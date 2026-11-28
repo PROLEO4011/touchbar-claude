@@ -20,7 +20,10 @@ enum AppLayout {
         var panes: [(row: Int, col: Int, ref: String)] = []
         if let p = st["lastPrimaryCodeSession"] as? [String: Any], let id = p["id"] as? String { panes.append((0, 0, id)) }
         for e in ((st["extraPanesByMode"] as? [String: Any])?["code"] as? [[String: Any]]) ?? [] {
-            guard let ref = (e["ref"] as? [String: Any])?["id"] as? String else { continue }
+            guard let r = e["ref"] as? [String: Any] else { continue }
+            // An empty pane where a new session is being set up ("code-draft") has no id yet.
+            let ref = r["id"] as? String ?? ((r["kind"] as? String ?? "").contains("draft") ? "draft:\(r["nonce"] ?? 0)" : nil)
+            guard let ref else { continue }
             let pos = e["pos"] as? [String: Any]
             panes.append(((pos?["row"] as? Int) ?? 0, (pos?["col"] as? Int) ?? 0, ref))
         }

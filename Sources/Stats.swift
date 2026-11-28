@@ -49,7 +49,8 @@ final class Chimes {
     private static let quickTask = 20.0       // no chime for replies faster than this
     private static let remindAfter = 120.0    // ping once more if a prompt is still waiting
 
-    func update(_ sessions: [StatusModel.Session]) {
+    /// `visible`: sessions on screen in the app; a session off screen only pings when it needs you.
+    func update(_ sessions: [StatusModel.Session], visible: Set<String>? = nil) {
         let now = Date().timeIntervalSince1970
         for s in sessions {
             defer { last[s.id] = s.state }
@@ -57,7 +58,7 @@ final class Chimes {
             guard let prev = last[s.id] else { continue }        // first sighting: stay quiet
             if prev != s.state {
                 if s.state == "waiting" { play("Ping") }
-                if s.state == "done", prev != "done", s.since - s.workStart >= Self.quickTask {
+                if s.state == "done", prev != "done", s.since - s.workStart >= Self.quickTask, visible?.contains(s.id) ?? true {
                     play(s.since - s.workStart >= 300 ? "Hero" : "Glass")
                 }
             } else if s.state == "waiting", now - s.since >= Self.remindAfter, !reminded.contains(s.id) {

@@ -44,6 +44,9 @@ final class Fleet {
     private(set) var panes: [PaneSlot] = []
     /// Whether the app's layout could be read at all.
     private(set) var layoutKnown = false
+    /// Sessions on screen in the app (every pane, split or not); nil when the layout is unknown.
+    /// Sessions that aren't on screen only show on the bar while they need you.
+    private(set) var visible: Set<String>?
     private var dead: Set<String> = []
     private var lastSlow = 0.0
     private let reader = TranscriptReader()
@@ -115,7 +118,9 @@ final class Fleet {
         var slots: [PaneSlot] = []
         let refs = AppLayout.paneRefs()
         for ref in refs ?? [] {
-            if ref.hasPrefix("local_") {
+            if ref.hasPrefix("draft:") {
+                slots.append(PaneSlot(ref: ref, sid: nil, title: "New session", remote: false))
+            } else if ref.hasPrefix("local_") {
                 let l = AppLayout.localSession(ref)
                 let sid = l.map(\.cli).flatMap { c in sessions.contains { $0.id == c } ? c : nil }
                 if let sid, let t = l?.title, !t.isEmpty { newLabels[sid] = t }
@@ -133,6 +138,7 @@ final class Fleet {
         }
         labels = newLabels; context = newContext; dead = newDead; remote = newRemote
         layoutKnown = refs != nil
+        visible = refs == nil ? nil : Set(slots.compactMap(\.sid))
         panes = slots.count >= 2 ? slots : []
     }
 
@@ -274,7 +280,7 @@ extension StatusModel {
             }
         }
         if sc.mood == .idle {
-            let last = s?.updated ?? (sessions.map(\.updated).max() ?? launchedAt)
+            let last = s?.updated ?? (shown.map(\.updated).max() ?? launchedAt)
             if Renderer.shouldSleep(idleFor: now - last) {
                 sc.sleeping = true
                 sc.title = "Zzz..."
@@ -325,10 +331,12 @@ extension StatusModel {
         if !fleet.panes.isEmpty {
             for p in fleet.panes.prefix(3) {
                 if let sid = p.sid, let lane = lane(for: sid, now: now) { out.append(lane); continue }
-                // A pane whose session hasn't reported yet (or a cloud session): show it, quietly.
+                // A pane whose session hasn't reported yet, a new one being set up, or a cloud session.
+                let draft = p.ref.hasPrefix("draft:")
                 let title = p.title.isEmpty ? (p.remote ? "Remote session" : "Session") : p.title
-                let sc = Scene(mood: .idle, t: 0, title: "", subtitle: "No status yet")
-                out.append(Lane(sid: "pane:" + p.ref, remote: p.remote, scene: sc, title: title, subtitle: "No status yet"))
+                let sub = draft ? "Not started" : "No status yet"
+                let sc = Scene(mood: .idle, t: 0, title: "", subtitle: sub)
+                out.append(Lane(sid: "pane:" + p.ref, remote: p.remote, scene: sc, title: title, subtitle: sub))
             }
             let shown = Set(fleet.panes.compactMap(\.sid))
             for s in sessions where !shown.contains(s.id) && s.state == "waiting" && out.count < 3 {

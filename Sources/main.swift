@@ -70,7 +70,7 @@ final class StatusModel {
         guard now - lastPoll >= 0.4 else { return }
         lastPoll = now
         sessions = fleet.refresh(Self.readSessions())
-        chimes.update(sessions)
+        chimes.update(sessions, visible: fleet.visible)
         var m = computeMood()
         if let p = preview {
             if now < p.until { m = p.mood } else { preview = nil; previewTweak = nil }
@@ -111,14 +111,20 @@ final class StatusModel {
         return out
     }
 
+    /// Sessions on screen in the Claude app (all of them when its layout can't be read).
+    var shown: [Session] {
+        guard let v = fleet.visible else { return sessions }
+        return sessions.filter { v.contains($0.id) }
+    }
     var working: [Session] {
         let now = Date().timeIntervalSince1970
-        return sessions.filter { ($0.state == "working" || $0.state == "compacting") && now - $0.updated < Self.staleWorking }
+        return shown.filter { ($0.state == "working" || $0.state == "compacting") && now - $0.updated < Self.staleWorking }
     }
+    /// Any session that needs you counts, on screen or not.
     var waiting: [Session] { sessions.filter { $0.state == "waiting" } }
     var done: [Session] {
         let now = Date().timeIntervalSince1970
-        return sessions.filter { $0.state == "done" && now - $0.since < Self.doneHold }
+        return shown.filter { $0.state == "done" && now - $0.since < Self.doneHold }
     }
 
     private func computeMood() -> Mood {
@@ -141,9 +147,9 @@ final class StatusModel {
         case .waiting: group = waiting
         case .working: group = working
         case .done: group = done
-        case .idle: group = sessions
+        case .idle: group = shown
         }
-        return (group.isEmpty ? sessions : group).max { $0.updated < $1.updated }
+        return (group.isEmpty ? shown : group).max { $0.updated < $1.updated }
     }
 
     func detailInfo() -> (SessionDetails?, Limits?) {
