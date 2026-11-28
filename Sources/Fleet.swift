@@ -281,6 +281,10 @@ extension StatusModel {
                 sc.subtitle = "Napping · idle \(Self.duration(now - last))"
             }
         }
+        // Waiting on a question (that isn't on the bar): say so, rather than a vague "needs you".
+        if sc.mood == .waiting, let s, s.tool == "AskUserQuestion" {
+            sc.subtitle = short ? "Has a question" : "Claude has a question for you"
+        }
         // The words say what the mascot is showing.
         if sc.compacting { sc.title = "Compacting..."; sc.subtitle = short ? "Compacting" : "Squeezing the context down" }
         if sc.failAge != nil {
