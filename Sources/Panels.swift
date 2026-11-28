@@ -1,0 +1,208 @@
+import Cocoa
+
+/// Small text helper shared by the panels (flipped views, so y grows downward).
+enum BarText {
+    static func draw(_ s: String, size: CGFloat, weight: NSFont.Weight = .regular, color: NSColor = .white,
+                     at p: NSPoint, maxWidth: CGFloat = .greatestFiniteMagnitude, mono: Bool = false) {
+        let para = NSMutableParagraphStyle()
+        para.lineBreakMode = .byTruncatingTail
+        let font = mono ? NSFont.monospacedSystemFont(ofSize: size, weight: weight) : NSFont.systemFont(ofSize: size, weight: weight)
+        let a = NSAttributedString(string: s, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: para])
+        if maxWidth < .greatestFiniteMagnitude {
+            a.draw(with: NSRect(x: p.x, y: p.y, width: max(0, maxWidth), height: size + 5),
+                   options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        } else {
+            a.draw(at: p)
+        }
+    }
+
+    static func width(_ s: String, size: CGFloat, weight: NSFont.Weight = .regular) -> CGFloat {
+        NSAttributedString(string: s, attributes: [.font: NSFont.systemFont(ofSize: size, weight: weight)]).size().width
+    }
+}
+
+private let clayColor = CGColor(srgbRed: 0.85, green: 0.47, blue: 0.34, alpha: 1)
+
+private func rounded(_ c: CGContext, _ r: CGRect, _ radius: CGFloat = 6) {
+    c.addPath(CGPath(roundedRect: r, cornerWidth: min(radius, r.width / 2), cornerHeight: min(radius, r.height / 2), transform: nil))
+}
+
+// MARK: - Touch feedback
+
+enum Feedback {
+    static let flashTime = 1.1
+
+    /// Soft glow under a finger.
+    static func highlight(_ c: CGContext, _ r: CGRect) {
+        c.setFillColor(CGColor(gray: 1, alpha: 0.12))
+        rounded(c, r); c.fillPath()
+    }
+
+    /// A key-like button (Apple's Touch Bar look): neutral grey, an SF Symbol, and it brightens
+    /// and presses in slightly under a finger.
+    /// Full height like the system keys beside it (28 of the bar's 30 points).
+    static func keyRect(rightEdge x: CGFloat, in b: CGRect, small: Bool = false) -> CGRect {
+        let w: CGFloat = small ? 30 : 40
+        return CGRect(x: x - w, y: b.minY + 1, width: w, height: b.height - 2)
+    }
+
+    /// A small SF Symbol, white at the given opacity.
+    static func symbol(_ c: CGContext, _ name: String, at p: CGPoint, size: CGFloat, alpha: CGFloat) {
+        let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [NSColor(white: 1, alpha: alpha)]))
+        guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg) else { return }
+        img.draw(in: CGRect(origin: p, size: img.size), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    }
+
+    static func key(_ c: CGContext, _ r: CGRect, symbol: String, pressed: Bool, size: CGFloat = 13) {
+        c.saveGState()
+        if pressed {
+            c.translateBy(x: r.midX, y: r.midY); c.scaleBy(x: 0.92, y: 0.92); c.translateBy(x: -r.midX, y: -r.midY)
+        }
+        c.setFillColor(CGColor(gray: 1, alpha: pressed ? 0.38 : 0.2))
+        rounded(c, r, 6); c.fillPath()
+        let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [.white]))
+        if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg) {
+            let s = img.size
+            img.draw(in: CGRect(x: r.midX - s.width / 2, y: r.midY - s.height / 2, width: s.width, height: s.height),
+                     from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
+        c.restoreGState()
+    }
+
+    /// "Allowed ✓" / "Denied ✕" pops in over the bar, then fades.
+    static func flash(_ c: CGContext, _ b: CGRect, text: String, ok: Bool, age: Double) {
+        let fadeOut = age > flashTime - 0.3 ? (flashTime - age) / 0.3 : 1
+        let pop = age < 0.18 ? 0.85 + 0.15 * power2Out(age / 0.18) : 1
+        c.saveGState()
+        c.setAlpha(CGFloat(max(0, fadeOut)))
+        c.setFillColor(CGColor(gray: 0, alpha: 0.92)); c.fill(b)
+        let label = (ok ? "✓  " : "✕  ") + text
+        let w = BarText.width(label, size: 13, weight: .bold) + 28
+        let chip = CGRect(x: b.midX - w / 2, y: b.minY + 3, width: w, height: b.height - 6)
+        c.translateBy(x: chip.midX, y: chip.midY); c.scaleBy(x: CGFloat(pop), y: CGFloat(pop)); c.translateBy(x: -chip.midX, y: -chip.midY)
+        c.setFillColor(ok ? CGColor(srgbRed: 0.33, green: 0.68, blue: 0.4, alpha: 1) : CGColor(gray: 0.32, alpha: 1))
+        rounded(c, chip); c.fillPath()
+        BarText.draw(label, size: 13, weight: .bold, at: NSPoint(x: chip.minX + 14, y: chip.midY - 8.5))
+        c.restoreGState()
+    }
+}
+
+// MARK: - Lanes: one per session when several are running side by side
+
+enum LaneRenderer {
+    static func draw(_ c: CGContext, bounds: CGRect, lanes: [Lane], hidden: Int, t: Double,
+                     appear: (String) -> Double, pressed: (Int) -> Bool, infoPressed: (Int) -> Bool) {
+        guard !lanes.isEmpty else { return }
+        let w = bounds.width / CGFloat(lanes.count)
+        for (i, lane) in lanes.enumerated() {
+            let r = CGRect(x: bounds.minX + CGFloat(i) * w, y: bounds.minY, width: w, height: bounds.height)
+            let a = power2Out(appear(lane.sid))                       // a new session slides up and fades in
+            c.saveGState()
+            c.setAlpha(CGFloat(a))
+            c.translateBy(x: 0, y: CGFloat(1 - a) * 8)
+            if lane.scene.mood == .waiting {                          // a session asking for you glows
+                let g = 0.16 + 0.12 * sin(t * 2 * .pi / 1.4)
+                c.setFillColor(clayColor.copy(alpha: CGFloat(g))!)
+                rounded(c, r.insetBy(dx: 2, dy: 1)); c.fillPath()
+            }
+            if pressed(i) { Feedback.highlight(c, r.insetBy(dx: 2, dy: 1)) }
+            if i > 0 {
+                c.setFillColor(CGColor(gray: 1, alpha: 0.18))
+                c.fill(CGRect(x: r.minX, y: r.minY + 5, width: 1, height: r.height - 10))
+            }
+            Renderer.draw(c, bounds: CGRect(x: r.minX + 2, y: r.minY, width: 44, height: r.height), scene: lane.scene, compact: true)
+            let key = Feedback.keyRect(rightEdge: r.maxX - 3, in: r, small: true)
+            var textEnd = key.minX - 4
+            if hidden > 0 && i == lanes.count - 1 {                  // "+2": more sessions than lanes
+                let s = "+\(hidden)"
+                let bw = BarText.width(s, size: 10, weight: .bold) + 10
+                let badge = CGRect(x: key.minX - 4 - bw, y: r.midY - 8, width: bw, height: 16)
+                c.setFillColor(CGColor(gray: 1, alpha: 0.14)); rounded(c, badge, 8); c.fillPath()
+                BarText.draw(s, size: 10, weight: .bold, color: NSColor(white: 1, alpha: 0.8), at: NSPoint(x: badge.minX + 5, y: badge.minY + 1.5))
+                textEnd = badge.minX - 4
+            }
+            var tx = r.minX + 48
+            if lane.remote {                                         // runs on your PC, relayed here
+                Feedback.symbol(c, "desktopcomputer", at: CGPoint(x: tx, y: r.minY + 3), size: 10, alpha: 0.7)
+                tx += 15
+            }
+            let tw = textEnd - tx
+            BarText.draw(lane.title, size: 12, weight: .semibold, at: NSPoint(x: tx, y: r.minY + 0.5), maxWidth: tw)
+            let subColor: NSColor = lane.scene.mood == .waiting ? NSColor(srgbRed: 1, green: 0.72, blue: 0.6, alpha: 1)
+                : NSColor(white: 1, alpha: 0.6)
+            BarText.draw(lane.subtitle, size: 10.5, color: subColor, at: NSPoint(x: r.minX + 48, y: r.minY + 15), maxWidth: textEnd - r.minX - 48)
+            Feedback.key(c, key, symbol: "info.circle", pressed: infoPressed(i), size: 11)
+            c.restoreGState()
+        }
+    }
+}
+
+// MARK: - Permission prompt: Deny with a tap, Allow by holding until the button fills up
+
+enum AskPanel {
+    struct Layout { let deny: CGRect; let allow: CGRect }
+
+    static func layout(_ b: CGRect) -> Layout {
+        let allow = CGRect(x: b.maxX - 3 - 128, y: b.minY + 1, width: 128, height: b.height - 2)
+        let deny = CGRect(x: allow.minX - 6 - 72, y: allow.minY, width: 72, height: allow.height)
+        return Layout(deny: deny, allow: allow)
+    }
+
+    static func draw(_ c: CGContext, bounds: CGRect, ask: PermissionAsk, count: Int, label: String,
+                     hint: Bool, allowProgress p: Double, denyPressed: Bool, t: Double) {
+        Renderer.draw(c, bounds: CGRect(x: bounds.minX + 2, y: bounds.minY, width: 44, height: bounds.height),
+                      scene: Scene(mood: .waiting, t: t, title: "", subtitle: ""), compact: true)
+        let l = layout(bounds)
+        let tx = bounds.minX + 50, tw = l.deny.minX - tx - 8
+        var title = "Allow \(friendly(ask.tool))?"
+        if count > 1 { title += "  1/\(count)" }
+        let tWidth = BarText.width(title, size: 12, weight: .semibold)
+        BarText.draw(title, size: 12, weight: .semibold, at: NSPoint(x: tx, y: bounds.minY + 0.5), maxWidth: tw)
+        BarText.draw(label, size: 10, color: NSColor(white: 1, alpha: 0.45),
+                     at: NSPoint(x: tx + tWidth + 8, y: bounds.minY + 2.5), maxWidth: tw - tWidth - 8)
+        BarText.draw(ask.summary.isEmpty ? ask.tool : ask.summary, size: 10.5, color: NSColor(white: 1, alpha: 0.7),
+                     at: NSPoint(x: tx, y: bounds.minY + 15), maxWidth: tw, mono: true)
+
+        // Deny: darkens while pressed.
+        c.setFillColor(CGColor(gray: 1, alpha: denyPressed ? 0.34 : 0.2))
+        rounded(c, l.deny); c.fillPath()
+        centred("Deny", in: l.deny)
+
+        // Allow: a neutral key at rest (orange text); it fills orange only while held. A tap
+        // nudges the fill a little and the label says to hold.
+        let r = l.allow
+        c.setFillColor(CGColor(gray: 1, alpha: 0.2))
+        rounded(c, r); c.fillPath()
+        if p > 0 {
+            c.saveGState()
+            rounded(c, r); c.clip()
+            c.setFillColor(clayColor)
+            c.fill(CGRect(x: r.minX, y: r.minY, width: r.width * CGFloat(p), height: r.height))
+            c.restoreGState()
+        }
+        let holding = p > 0 && !hint
+        let text = holding ? (p >= 0.98 ? "Allowed" : "Keep holding…") : (hint ? "Hold, don't tap" : "Hold to Allow")
+        centred(text, in: r, color: holding ? .white : NSColor(srgbRed: 1, green: 0.66, blue: 0.52, alpha: 1))
+    }
+
+    private static func centred(_ text: String, in r: CGRect, color: NSColor = .white) {
+        let w = BarText.width(text, size: 12, weight: .semibold)
+        BarText.draw(text, size: 12, weight: .semibold, color: color, at: NSPoint(x: r.midX - w / 2, y: r.midY - 8))
+    }
+
+    private static func friendly(_ tool: String) -> String {
+        switch tool {
+        case "Bash": return "command"
+        case "Edit", "MultiEdit": return "edit"
+        case "Write": return "new file"
+        case "WebFetch": return "web fetch"
+        case "WebSearch": return "web search"
+        case "": return "this"
+        default:
+            if tool.hasPrefix("mcp__") { return tool.components(separatedBy: "__").last ?? tool }
+            return tool
+        }
+    }
+}

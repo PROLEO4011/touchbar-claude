@@ -3,6 +3,7 @@ import Cocoa
 /// What we know about one Claude Code session, read from its transcript (.jsonl).
 struct SessionDetails {
     var model = ""            // e.g. "claude-opus-5-5"
+    var windowSize = 0        // known context window (remote status line), else inferred
     var effort = ""           // e.g. "medium"
     var contextTokens = 0     // tokens in the context window on the latest request
     var outputTokens = 0      // total tokens Claude has written this session
@@ -15,6 +16,7 @@ struct SessionDetails {
 
     /// Context window size: 1M models are marked "[1m]"; otherwise assume 200k unless usage proves bigger.
     var contextLimit: Int {
+        if windowSize > 0 { return windowSize }
         if model.contains("[1m]") || contextTokens > 200_000 { return 1_000_000 }
         return 200_000
     }
@@ -118,92 +120,5 @@ struct Limits {
             l.cost = (cost["total_cost_usd"] as? NSNumber)?.doubleValue
         }
         return l
-    }
-}
-
-enum DetailsRenderer {
-    private static let labelFont = NSFont.systemFont(ofSize: 9, weight: .semibold)
-    private static let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
-
-    static func draw(_ c: CGContext, bounds: CGRect, details d: SessionDetails?, limits l: Limits?) {
-        var x = bounds.minX + 54
-        guard let d else {
-            text("No Claude Code session yet", NSFont.systemFont(ofSize: 12), .init(white: 1, alpha: 0.6),
-                 at: NSPoint(x: x, y: bounds.midY - 8))
-            return
-        }
-        func chip(_ label: String, width: CGFloat, value: (CGFloat) -> Void) {
-            text(label, labelFont, NSColor(white: 1, alpha: 0.45), at: NSPoint(x: x, y: bounds.minY + 1))
-            value(x)
-            c.setFillColor(CGColor(gray: 1, alpha: 0.15))
-            c.fill(CGRect(x: x + width - 8, y: bounds.minY + 5, width: 1, height: bounds.height - 10))
-            x += width
-        }
-        let vy = bounds.minY + 13
-
-        chip(d.effort.isEmpty ? "MODEL" : "MODEL · \(d.effort.uppercased())", width: 108) { x in
-            text(d.modelName, valueFont, .white, at: NSPoint(x: x, y: vy))
-        }
-
-        chip("CONTEXT", width: 116) { x in
-            let pct = Double(d.contextTokens) / Double(d.contextLimit)
-            gauge(c, x: x, y: vy + 5, pct: pct)
-            text("\(compactTokens(d.contextTokens))/\(compactTokens(d.contextLimit))", valueFont, .white,
-                 at: NSPoint(x: x + 38, y: vy))
-        }
-
-        if let l, let five = l.fiveHour {
-            chip("PLAN USAGE (5H · WEEK)", width: 172) { x in
-                gauge(c, x: x, y: vy + 5, pct: five / 100)
-                var s = "\(Int(five.rounded()))%"
-                if let r = l.fiveReset { s += " ↻" + resetIn(r) }
-                if let w = l.week { s += " · \(Int(w.rounded()))%" }
-                text(s, valueFont, .white, at: NSPoint(x: x + 38, y: vy))
-            }
-        } else {
-            chip("WRITTEN", width: 92) { x in
-                var s = compactTokens(d.outputTokens) + " tok"
-                if let cost = l?.cost { s = String(format: "$%.2f", cost) }
-                text(s, valueFont, .white, at: NSPoint(x: x, y: vy))
-            }
-        }
-
-        chip("SESSION", width: bounds.maxX - x) { x in
-            var parts: [String] = []
-            if !d.project.isEmpty { parts.append(d.project + (d.branch.isEmpty ? "" : " (\(d.branch))")) }
-            if let s = d.startedAt {
-                let m = Int(Date().timeIntervalSince(s) / 60)
-                parts.append(m >= 60 ? "\(m / 60)h\(m % 60)m" : "\(m)m")
-            }
-            text(parts.joined(separator: " · "), valueFont, .white, at: NSPoint(x: x, y: vy), maxWidth: bounds.maxX - x - 4)
-        }
-    }
-
-    private static func resetIn(_ epoch: Double) -> String {
-        let s = max(0, epoch - Date().timeIntervalSince1970)
-        return s >= 3600 ? "\(Int(s / 3600))h\(Int(s.truncatingRemainder(dividingBy: 3600) / 60))m" : "\(Int(s / 60))m"
-    }
-
-    static func gauge(_ c: CGContext, x: CGFloat, y: CGFloat, pct: Double, width w: CGFloat = 32) {
-        let h: CGFloat = 6
-        c.setFillColor(CGColor(gray: 1, alpha: 0.18))
-        c.fill(CGRect(x: x, y: y, width: w, height: h))
-        let p = min(1, max(0, pct))
-        let color: CGColor = p < 0.6 ? CGColor(srgbRed: 0.55, green: 0.82, blue: 0.49, alpha: 1)
-            : p < 0.85 ? CGColor(srgbRed: 0.95, green: 0.76, blue: 0.31, alpha: 1)
-            : CGColor(srgbRed: 0.91, green: 0.40, blue: 0.36, alpha: 1)
-        c.setFillColor(color)
-        c.fill(CGRect(x: x, y: y, width: max(1, w * CGFloat(p)), height: h))
-    }
-
-    private static func text(_ s: String, _ f: NSFont, _ col: NSColor, at p: NSPoint, maxWidth: CGFloat = .greatestFiniteMagnitude) {
-        let para = NSMutableParagraphStyle()
-        para.lineBreakMode = .byTruncatingTail
-        let a = NSAttributedString(string: s, attributes: [.font: f, .foregroundColor: col, .paragraphStyle: para])
-        if maxWidth < .greatestFiniteMagnitude {
-            a.draw(with: NSRect(x: p.x, y: p.y, width: maxWidth, height: f.pointSize + 5), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
-        } else {
-            a.draw(at: p)
-        }
     }
 }

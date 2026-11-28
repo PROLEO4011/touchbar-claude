@@ -43,7 +43,10 @@ enum PrivateTouchBar {
 // MARK: - Status model (reads the files the Claude Code hook writes)
 
 final class StatusModel {
-    struct Session { var id: String; var state: String; var since: Double; var workStart: Double; var updated: Double; var tool: String }
+    struct Session {
+        var id: String; var state: String; var since: Double; var workStart: Double; var updated: Double; var tool: String
+        var recent = ""; var streak = 0     // last finished tool and how many times in a row it ran
+    }
 
     static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar/sessions")
     static let doneHold: Double = 60         // wave the flag this long, then go back to idle
@@ -53,22 +56,30 @@ final class StatusModel {
     private(set) var animStart = CACurrentMediaTime()
     private(set) var sessions: [Session] = []
     private var lastPoll = 0.0
-    private var preview: (mood: Mood, until: Double)?
+    private(set) var preview: (mood: Mood, until: Double)?
+    var previewTweak: ((inout Scene) -> Void)?
     var onMoodChange: ((Mood) -> Void)?
+    let fleet = Fleet()
+    let chimes = Chimes()
+    let launchedAt = Date().timeIntervalSince1970
+    /// Set while the details page is about one lane's session.
+    var focusOverride: String?
 
     func tick() {
         let now = CACurrentMediaTime()
         guard now - lastPoll >= 0.4 else { return }
         lastPoll = now
-        sessions = Self.readSessions()
+        sessions = fleet.refresh(Self.readSessions())
+        chimes.update(sessions)
         var m = computeMood()
         if let p = preview {
-            if now < p.until { m = p.mood } else { preview = nil }
+            if now < p.until { m = p.mood } else { preview = nil; previewTweak = nil }
         }
         setMood(m)
     }
 
-    func startPreview(_ m: Mood) {
+    func startPreview(_ m: Mood, tweak: ((inout Scene) -> Void)? = nil) {
+        previewTweak = tweak
         preview = (m, CACurrentMediaTime() + (m == .done ? 20 : 12))
         mood = m == .idle ? .working : .idle   // force a change so the animation restarts
         lastPoll = 0
@@ -90,17 +101,19 @@ final class StatusModel {
         for f in files where !f.hasPrefix(".") {
             let url = dir.appendingPathComponent(f)
             guard let s = try? String(contentsOf: url, encoding: .utf8) else { continue }
-            let parts = s.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ", maxSplits: 4).map(String.init)
+            let parts = s.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ").map(String.init)
             guard parts.count >= 4, let since = Double(parts[1]), let ws = Double(parts[2]), let up = Double(parts[3]) else { continue }
             if now - up > 12 * 3600 { try? fm.removeItem(at: url); continue }   // abandoned session
-            out.append(Session(id: f, state: parts[0], since: since, workStart: ws, updated: up, tool: parts.count > 4 ? parts[4] : ""))
+            let field = { (i: Int) in parts.count > i && parts[i] != "-" ? parts[i] : "" }
+            out.append(Session(id: f, state: parts[0], since: since, workStart: ws, updated: up, tool: field(4),
+                               recent: field(5), streak: Int(field(6)) ?? 0))
         }
         return out
     }
 
     var working: [Session] {
         let now = Date().timeIntervalSince1970
-        return sessions.filter { $0.state == "working" && now - $0.updated < Self.staleWorking }
+        return sessions.filter { ($0.state == "working" || $0.state == "compacting") && now - $0.updated < Self.staleWorking }
     }
     var waiting: [Session] { sessions.filter { $0.state == "waiting" } }
     var done: [Session] {
@@ -122,6 +135,7 @@ final class StatusModel {
 
     /// The session the bar is currently about: the one driving the mood, else the most recent.
     var focusSession: Session? {
+        if let o = focusOverride, let s = sessions.first(where: { $0.id == o }) { return s }
         let group: [Session]
         switch mood {
         case .waiting: group = waiting
@@ -141,7 +155,8 @@ final class StatusModel {
             let meta = Self.dir.deletingLastPathComponent().appendingPathComponent("meta/\(sid)")
             if let lines = try? String(contentsOf: meta, encoding: .utf8).split(separator: "\n").map(String.init),
                let path = lines.first {
-                d = reader.details(transcript: path, cwd: lines.count > 1 ? lines[1] : "")
+                let cwd = lines.count > 1 ? lines[1] : ""
+                d = path == "remote" ? RemoteServer.details(sid: sid, cwd: cwd) : reader.details(transcript: path, cwd: cwd)
             }
         }
         let l = Limits.read(sessionId: sid)
@@ -152,9 +167,9 @@ final class StatusModel {
     // MARK: Jump to the session (tap)
 
     /// Brings the app running the focus session to the front (Terminal, iTerm, VS Code, Claude...).
-    func activateFocusApp() {
+    func activateFocusApp(sid lane: String? = nil) {
         var target: NSRunningApplication?
-        if let sid = focusSession?.id {
+        if let sid = lane ?? focusSession?.id {
             let meta = Self.dir.deletingLastPathComponent().appendingPathComponent("meta/\(sid)")
             let lines = (try? String(contentsOf: meta, encoding: .utf8))?
                 .components(separatedBy: "\n") ?? []
@@ -190,7 +205,8 @@ final class StatusModel {
 
     // MARK: Text for the bar
 
-    func scene() -> Scene {
+    /// The scene before extras; `scene()` (Fleet.swift) decorates it.
+    func baseScene() -> Scene {
         let t = CACurrentMediaTime() - animStart
         let now = Date().timeIntervalSince1970
         let isPreview = preview != nil
@@ -224,19 +240,7 @@ final class StatusModel {
         }
     }
 
-    static func label(for tool: String) -> String {
-        switch tool {
-        case "": return "Thinking"
-        case "Bash", "BashOutput", "KillShell": return "Running a command"
-        case "Edit", "MultiEdit", "Write", "NotebookEdit": return "Editing files"
-        case "Read": return "Reading files"
-        case "Grep", "Glob", "LS": return "Searching the code"
-        case "WebFetch", "WebSearch": return "Browsing the web"
-        case "Task", "Agent": return "Running a subagent"
-        case "TodoWrite": return "Planning"
-        default: return tool.hasPrefix("mcp__") ? "Using a tool" : tool
-        }
-    }
+    static func label(for tool: String) -> String { ToolKind.describe(tool).long }
 
     static func duration(_ s: Double) -> String {
         let s = Int(max(0, s))
@@ -259,62 +263,6 @@ enum SpinnerVerbs {
     ]
 }
 
-// MARK: - Views
-
-final class MascotView: NSView {
-    let model: StatusModel
-    let compact: Bool
-    var onTap: (() -> Void)?
-    var onLongPress: (() -> Void)?
-    private var swallowTap = false
-    /// Full bar only: show model / context / usage instead of the status text.
-    var detailsUntil: Double = 0
-    var showingDetails: Bool { !compact && CACurrentMediaTime() < detailsUntil }
-    func toggleDetails() { detailsUntil = showingDetails ? 0 : CACurrentMediaTime() + 15 }
-
-    init(model: StatusModel, compact: Bool) {
-        self.model = model
-        self.compact = compact
-        super.init(frame: NSRect(x: 0, y: 0, width: compact ? 46 : MascotView.fullWidth, height: 30))
-        wantsLayer = true
-        let tap = NSClickGestureRecognizer(target: self, action: #selector(tapped))
-        tap.allowedTouchTypes = .direct
-        addGestureRecognizer(tap)
-        let hold = NSPressGestureRecognizer(target: self, action: #selector(held(_:)))
-        hold.allowedTouchTypes = .direct
-        hold.minimumPressDuration = 0.45
-        addGestureRecognizer(hold)
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    static let fullWidth: CGFloat = 540
-    override var isFlipped: Bool { true }
-    override var intrinsicContentSize: NSSize { NSSize(width: compact ? 46 : Self.fullWidth, height: 30) }
-
-    @objc private func tapped() {
-        if swallowTap { swallowTap = false; return }   // the finger-up that ended a long press
-        onTap?()
-    }
-
-    @objc private func held(_ g: NSPressGestureRecognizer) {
-        guard g.state == .began else { return }
-        swallowTap = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.swallowTap = false }
-        onLongPress?()
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let c = NSGraphicsContext.current?.cgContext else { return }
-        if showingDetails {
-            Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: 46, height: bounds.height), scene: model.scene(), compact: true)
-            let (d, l) = model.detailInfo()
-            DetailsRenderer.draw(c, bounds: bounds, details: d, limits: l)
-        } else {
-            Renderer.draw(c, bounds: bounds, scene: model.scene(), compact: compact)
-        }
-    }
-}
-
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDelegate {
@@ -324,6 +272,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     var bar: NSTouchBar!
     var trayView: MascotView!
     var fullView: MascotView!
+    var fullWidth: NSLayoutConstraint!
+    private var askCount = 0
     var statusItem: NSStatusItem!
     var timer: Timer?
     let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -377,17 +327,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             .map { NSAttributedString(string: $0 + "...", attributes: [.font: titleFont]).size().width }
             .max() ?? 82
         fullView = MascotView(model: model, compact: false)
-        fullView.widthAnchor.constraint(equalToConstant: MascotView.fullWidth).isActive = true
+        fullWidth = fullView.widthAnchor.constraint(equalToConstant: MascotView.fullWidth)
+        fullWidth.isActive = true
         trayView = MascotView(model: model, compact: true)
         trayView.widthAnchor.constraint(equalToConstant: 46).isActive = true
-        // Tap: jump to the app running Claude. Long-press: model / context / usage details.
-        trayView.onTap = { [weak self] in self?.showBar() }
-        trayView.onLongPress = { [weak self] in
+        // Tap: jump to the app running Claude (in lanes: that lane's session).
+        // Hold: details, hold again: today's stats (in lanes: about the lane you held).
+        trayView.onTap = { [weak self] _ in self?.showBar() }
+        trayView.onLongPress = { [weak self] _ in
             self?.showBar()
-            self?.fullView.detailsUntil = CACurrentMediaTime() + 15
+            self?.fullView.showDetails()
         }
-        fullView.onTap = { [weak self] in self?.model.activateFocusApp() }
-        fullView.onLongPress = { [weak self] in self?.fullView.toggleDetails() }
+        fullView.onTap = { [weak self] p in
+            guard let self else { return }
+            self.model.activateFocusApp(sid: self.fullView.laneSession(at: p))
+        }
+        fullView.onLongPress = { [weak self] p in
+            guard let self else { return }
+            if !self.fullView.showingDetails, let sid = self.fullView.laneSession(at: p) { self.model.focusOverride = sid }
+            self.fullView.cycleDetails()
+        }
+        fullView.onDoubleTap = { [weak self] _ in self?.model.playNextTrick() }
+        Fleet.syncApproveFlag()
+        if RemoteServer.isConfigured { RemoteServer.shared.start() }   // sessions on your Windows PC
 
         bar = NSTouchBar()
         bar.delegate = self
@@ -415,6 +377,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     private func frame() {
         model.tick()
         checkScreenshot()
+        let w = fullView.wantedWidth
+        if fullWidth.constant != w {                     // lanes and prompts use the wider bar
+            fullWidth.constant = w
+            fullView.invalidateIntrinsicContentSize()
+        }
+        let asks = model.fleet.asks.count               // a new permission prompt always pops up
+        if asks > askCount, Fleet.approveEnabled, !steppedAside { showBar() }
+        askCount = asks
+        fullView.tick()
+        trayView.tick()
         fullView.needsDisplay = true
         trayView.needsDisplay = true
     }
@@ -455,12 +427,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         auto.target = self
         auto.state = autoShow ? .on : .off
         menu.addItem(.separator())
+        addExtraToggles(to: menu)
+        menu.addItem(.separator())
         let previewMenu = NSMenu()
-        for (title, m) in [("Idle", Mood.idle), ("Building", .working), ("Needs you", .waiting), ("Done + flag", .done)] {
-            let it = previewMenu.addItem(withTitle: title, action: #selector(preview(_:)), keyEquivalent: "")
-            it.target = self
-            it.representedObject = m.rawValue
-        }
+        addExtraPreviews(to: previewMenu)
         let p = menu.addItem(withTitle: "Preview animation", action: nil, keyEquivalent: "")
         menu.setSubmenu(previewMenu, for: p)
         menu.addItem(.separator())
@@ -471,6 +441,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     func menuWillOpen(_ menu: NSMenu) {
         let s = model.scene()
         statusLine.title = "\(s.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))) — \(s.subtitle)"
+        refreshExtraItems(menu)
     }
 
     @objc private func toggleAuto(_ sender: NSMenuItem) {

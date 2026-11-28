@@ -29,11 +29,19 @@ struct Scene {
     var t: Double          // seconds since this mood started
     var title: String
     var subtitle: String
+    // Extras (see MascotExtras.swift): what the mascot is doing beyond the four moods.
+    var tool: ToolKind = .build
+    var sleeping = false
+    var compacting = false
+    var tired: Double = 0          // share of the context window used, 0...1
+    var buddies = 0                // subagents running right now
+    var celebration: Celebration = .classic
+    var failAge: Double? = nil     // seconds since a tool failed, while it's recent
 }
 
 // MARK: - Geometry & palette
 
-private enum G {
+enum G {
     // Same proportions as the reference (Codrops article): one ~11-unit "pixel" grid.
     // Outer legs line up with the body's edges; arms are leg-width blocks on each side.
     static let body = CGRect(x: 11, y: 0, width: 85, height: 60)
@@ -52,12 +60,12 @@ private enum G {
     static let viewTop: CGFloat = -21, viewUnits: CGFloat = 110
 }
 
-private func rgb(_ v: UInt32) -> CGColor {
+func rgb(_ v: UInt32) -> CGColor {
     CGColor(srgbRed: CGFloat((v >> 16) & 0xFF) / 255, green: CGFloat((v >> 8) & 0xFF) / 255,
             blue: CGFloat(v & 0xFF) / 255, alpha: 1)
 }
 
-private enum C {
+enum C {
     static let clay = rgb(0xD97757)
     static let eye = rgb(0x2A1B16)
     static let wood = rgb(0x8A5A3B)
@@ -75,17 +83,17 @@ private enum C {
 
 // MARK: - Easing / helpers (GSAP-style)
 
-private func clamp01(_ x: Double) -> Double { min(1, max(0, x)) }
-private func seg(_ t: Double, _ a: Double, _ b: Double) -> Double { clamp01((t - a) / (b - a)) }
-private func power2Out(_ x: Double) -> Double { 1 - (1 - x) * (1 - x) }
-private func power2InOut(_ x: Double) -> Double { x < 0.5 ? 2 * x * x : 1 - pow(-2 * x + 2, 2) / 2 }
-private func power3In(_ x: Double) -> Double { x * x * x }
-private func lerp(_ a: Double, _ b: Double, _ k: Double) -> Double { a + (b - a) * k }
-private func rad(_ deg: CGFloat) -> CGFloat { deg * .pi / 180 }
+func clamp01(_ x: Double) -> Double { min(1, max(0, x)) }
+func seg(_ t: Double, _ a: Double, _ b: Double) -> Double { clamp01((t - a) / (b - a)) }
+func power2Out(_ x: Double) -> Double { 1 - (1 - x) * (1 - x) }
+func power2InOut(_ x: Double) -> Double { x < 0.5 ? 2 * x * x : 1 - pow(-2 * x + 2, 2) / 2 }
+func power3In(_ x: Double) -> Double { x * x * x }
+func lerp(_ a: Double, _ b: Double, _ k: Double) -> Double { a + (b - a) * k }
+func rad(_ deg: CGFloat) -> CGFloat { deg * .pi / 180 }
 private func fmod(_ a: Double, _ b: Double) -> Double { let r = a.truncatingRemainder(dividingBy: b); return r < 0 ? r + b : r }
 
 /// Tiny deterministic RNG so particles look random but stay stable frame to frame.
-private struct LCG {
+struct LCG {
     var s: UInt64
     init(_ seed: Int) { s = UInt64(truncatingIfNeeded: seed &* 2654435761 &+ 1013904223) | 1 }
     mutating func next() -> Double {
@@ -96,14 +104,14 @@ private struct LCG {
 
 // MARK: - Poses per mood
 
-private func breathe(_ p: inout Pose, _ t: Double) {
+func breathe(_ p: inout Pose, _ t: Double) {
     let b = sin(t * 2 * .pi / 2.8)
     p.bodySY = 1 + 0.02 * CGFloat(b)
     p.lArm.dy -= 0.7 * CGFloat(b)
     p.rArm.dy -= 0.7 * CGFloat(b)
 }
 
-private func blink(_ p: inout Pose, _ t: Double) {
+func blink(_ p: inout Pose, _ t: Double) {
     let bt = fmod(t, 3.7)
     if bt > 3.56 || (Int(t / 3.7) % 3 == 2 && bt > 3.30 && bt < 3.42) { p.blink = 0.15 }
 }
@@ -131,11 +139,11 @@ private let restAfterWalk = 1.8    // breathe and blink after arriving
 private let idleHalf = restDuration + lookDuration + walkDuration + restAfterWalk
 private let idleLoop = idleHalf * 2
 
-private func power3InOut(_ x: Double) -> Double { x < 0.5 ? 4 * x * x * x : 1 - pow(-2 * x + 2, 3) / 2 }
+func power3InOut(_ x: Double) -> Double { x < 0.5 ? 4 * x * x * x : 1 - pow(-2 * x + 2, 3) / 2 }
 private func sineOut(_ x: Double) -> Double { sin(x * .pi / 2) }
 private func power1InOut(_ x: Double) -> Double { power2InOut(x) * 0.5 + x * 0.5 }
 
-private func idlePose(_ t: Double) -> Pose {
+func idlePose(_ t: Double) -> Pose {
     var p = Pose()
     let lt = fmod(t, idleLoop)
     let goingBack = lt >= idleHalf
@@ -204,8 +212,8 @@ private func idlePose(_ t: Double) -> Pose {
     return p
 }
 
-private let hammerPeriod = 0.72
-private let hammerImpact = 0.58
+let hammerPeriod = 0.72
+let hammerImpact = 0.58
 
 private func hammerAngle(_ u: Double) -> Double {
     if u < 0.34 { return lerp(95, -35, power2Out(u / 0.34)) }               // wind up
@@ -214,7 +222,7 @@ private func hammerAngle(_ u: Double) -> Double {
     return 95 - 10 * sin(.pi * (u - hammerImpact) / (hammerPeriod - hammerImpact)) // rebound
 }
 
-private func workingPose(_ t: Double) -> Pose {
+func workingPose(_ t: Double) -> Pose {
     var p = Pose()
     let u = fmod(t, hammerPeriod)
     let ang = hammerAngle(u)
@@ -233,7 +241,7 @@ private func workingPose(_ t: Double) -> Pose {
     return p
 }
 
-private func waitingPose(_ t: Double) -> Pose {
+func waitingPose(_ t: Double) -> Pose {
     var p = Pose()
     breathe(&p, t)
     blink(&p, t)
@@ -257,8 +265,8 @@ private func waitingPose(_ t: Double) -> Pose {
     return p
 }
 
-private let celebrateDuration = 3.0   // three full stomp cycles (24 frames x 125 ms)
-private let stompFrame = 0.125
+let celebrateDuration = 3.0   // three full stomp cycles (24 frames x 125 ms)
+let stompFrame = 0.125
 
 private func stompPose(_ f: Int) -> Pose {
     var p = Pose()
@@ -309,7 +317,7 @@ private func flagKey(_ tf: Double) -> FlagKey {
     return step < flagRise.count ? flagRise[step] : flagLoop[(step - flagRise.count) % flagLoop.count]
 }
 
-private func flagPose(_ tf: Double) -> Pose {
+func flagPose(_ tf: Double) -> Pose {
     var p = Pose()
     let k = flagKey(tf)
     p.eyes = .happy
@@ -377,44 +385,31 @@ enum Renderer {
         let x0: CGFloat = (compact ? bounds.minX + 2 + 10 * s0 : bounds.minX + 8 + 22 * s0) + keepCentre
 
         if !compact {
-            drawText(scene, x: bounds.minX + 8 + 22 * s0 + 206 * s0 + 10, maxX: bounds.maxX - 6, bounds: bounds)
+            // Subagent buddies stand between the mascot and the text, which moves over for them.
+            let buddyRoom = scene.buddies > 0 ? CGFloat(min(scene.buddies, maxBuddies)) * buddyStep * s0 + 4 : 0
+            drawText(scene, x: bounds.minX + 8 + 22 * s0 + 206 * s0 + 10 + buddyRoom, maxX: bounds.maxX - 6, bounds: bounds)
         }
 
         c.saveGState()
         c.clip(to: bounds)
         c.translateBy(x: x0, y: bounds.minY - top * s)
         c.scaleBy(x: s, y: s)
-        drawStage(c, scene, compact: compact)
+        drawScene(c, scene, compact: compact)
         c.restoreGState()
     }
 
-    private static func drawStage(_ c: CGContext, _ sc: Scene, compact: Bool) {
-        let t = sc.t
-        switch sc.mood {
-        case .idle:
-            var p = idlePose(t)
-            if compact { p.gx = 0 }
-            drawMascot(c, p)
-
-        case .waiting:
-            let p = waitingPose(t)
-            drawMascot(c, p)
-            drawBubble(c, t)
-
-        case .working:
-            if !compact { drawWall(c, t) }
-            drawMascot(c, workingPose(t), prop: drawHammer)
-            drawSparks(c, t)
-
-        case .done:
-            drawConfetti(c, t)      // behind the mascot
-            if t < celebrateDuration {
-                drawStompSprite(c, Int(t / stompFrame) % 8)
-            } else {
-                let tf = t - celebrateDuration
-                drawMascot(c, flagPose(tf), bodyProp: { c in drawFlag(c, tf) })
-            }
+    /// The original finish: stomp with confetti, then wave the chequered flag.
+    static func drawClassicDone(_ c: CGContext, _ t: Double) {
+        drawConfetti(c, t)      // behind the mascot
+        if t < celebrateDuration {
+            drawStompSprite(c, Int(t / stompFrame) % 8)
+        } else {
+            drawFlagWave(c, t - celebrateDuration)
         }
+    }
+
+    static func drawFlagWave(_ c: CGContext, _ tf: Double) {
+        drawMascot(c, flagPose(tf), bodyProp: { c in drawFlag(c, tf) })
     }
 
     // MARK: Mascot
@@ -516,7 +511,7 @@ enum Renderer {
 
     // MARK: Props (drawn in right-arm space; hand is around x 98...116, y 26...42)
 
-    private static func drawHammer(_ c: CGContext) {
+    static func drawHammer(_ c: CGContext) {
         // Drawn for the long (reaching) arm: the hand end is at x 107...118.
         c.setFillColor(C.wood)
         c.fill(CGRect(x: 110, y: 4, width: 5, height: 30))
@@ -532,7 +527,7 @@ enum Renderer {
 
     /// Drawn in body space: raised hand on the body's top-right corner, a vertical pole, and
     /// the flag as 5-unit checker cells (white and grey, since the Touch Bar is black).
-    private static func drawFlag(_ c: CGContext, _ tf: Double) {
+    static func drawFlag(_ c: CGContext, _ tf: Double) {
         let k = flagKey(tf)
         let g: CGFloat = 6.5                     // big flag cells, fewer of them
         // Hand sticks out of the body's right side at arm height, gripping the pole.
@@ -562,7 +557,7 @@ enum Renderer {
 
     // MARK: World effects
 
-    private static func drawWall(_ c: CGContext, _ t: Double) {
+    static func drawWall(_ c: CGContext, _ t: Double) {
         // A brick lands every second hammer strike; the wall resets after 16 bricks.
         let strikes = t < hammerImpact ? 0 : Int((t - hammerImpact) / hammerPeriod) + 1
         let n = (strikes / 2) % 17
@@ -582,7 +577,7 @@ enum Renderer {
         }
     }
 
-    private static func drawSparks(_ c: CGContext, _ t: Double) {
+    static func drawSparks(_ c: CGContext, _ t: Double) {
         guard t >= hammerImpact else { return }
         let k = Int((t - hammerImpact) / hammerPeriod)
         let age = t - (hammerImpact + Double(k) * hammerPeriod)
@@ -604,7 +599,7 @@ enum Renderer {
     /// One stomp frame. Drawn on the reference's pixel grid: P = one leg width, x in pixels
     /// from the body's left edge, y in pixels up from the ground. Frames: 0 squat, 1-3 reach
     /// up-right (the tilt is drawn as half-pixel steps, not a rotation), 4 squat, 5-7 mirrored.
-    private static func drawStompSprite(_ c: CGContext, _ frame: Int) {
+    static func drawStompSprite(_ c: CGContext, _ frame: Int) {
         let P: CGFloat = G.legW
         let mirrored = frame >= 5
         let f = frame >= 4 ? frame - 4 : frame
@@ -682,7 +677,7 @@ enum Renderer {
     ]
     private static let confettiColors: [CGColor] = [rgb(0xD97757), rgb(0xC46686), rgb(0x6A9BCC)]
 
-    private static func drawConfetti(_ c: CGContext, _ t: Double) {
+    static func drawConfetti(_ c: CGContext, _ t: Double) {
         // Burst 1 fires one frame in, when the right hand is up; burst 2 (mirrored, from the
         // left) fires six frames in, at the opposite stomp. Each repeats every 8 frames.
         let cycle = 8 * stompFrame
@@ -717,7 +712,7 @@ enum Renderer {
         ".....",
         "..#..",
     ]
-    private static func drawBubble(_ c: CGContext, _ t: Double) {
+    static func drawBubble(_ c: CGContext, _ t: Double) {
         let u = fmod(t, 1.6)
         var hop = 0.0, tilt = 0.0
         if u < 0.16 { hop = sin(u / 0.16 * .pi / 2) }                                  // pop up
@@ -763,7 +758,7 @@ enum Renderer {
         title.draw(at: NSPoint(x: x, y: y))
         // While working, the subtitle sits after a fixed column (wide enough for the longest
         // spinner verb plus "..."), so it doesn't jump as the words and dots change.
-        let titleCol = sc.mood == .working ? workingTitleWidth : title.size().width
+        let titleCol = max(workingTitleWidth, title.size().width)   // same column in every state: no jumping
         let subX = x + titleCol + 10
         sub.draw(with: NSRect(x: subX, y: y + (th - sub.size().height) / 2 + 0.5, width: max(0, maxX - subX), height: sub.size().height),
                  options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])

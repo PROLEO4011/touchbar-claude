@@ -16,7 +16,7 @@ p = sys.argv[1]
 s = json.load(open(p))
 hooks = s.get("hooks", {})
 for ev in list(hooks):
-    hooks[ev] = [g for g in hooks[ev] if not any("claudebar-hook" in h.get("command", "") for h in g.get("hooks", []))]
+    hooks[ev] = [g for g in hooks[ev] if not any("/.claude/claudebar/" in h.get("command", "") for h in g.get("hooks", []))]
     if not hooks[ev]: del hooks[ev]
 if not hooks: s.pop("hooks", None)
 if "claudebar" in s.get("statusLine", {}).get("command", ""): s.pop("statusLine")
@@ -35,29 +35,41 @@ cp hooks/claudebar-hook.sh "$HOOK_DIR/claudebar-hook.sh"
 chmod +x "$HOOK_DIR/claudebar-hook.sh"
 cp hooks/claudebar-statusline.sh "$HOOK_DIR/claudebar-statusline.sh"
 chmod +x "$HOOK_DIR/claudebar-statusline.sh"
+cp hooks/claudebar-permission.sh "$HOOK_DIR/claudebar-permission.sh"
+chmod +x "$HOOK_DIR/claudebar-permission.sh"
 
-[ -f "$SETTINGS" ] && cp "$SETTINGS" "$SETTINGS.claudebar-backup"
+# Back up settings.json once: re-running the installer keeps the backup of your original.
+[ -f "$SETTINGS" ] && [ ! -f "$SETTINGS.claudebar-backup" ] && cp "$SETTINGS" "$SETTINGS.claudebar-backup"
 python3 - "$SETTINGS" <<'PY'
 import json, os, sys
 p = sys.argv[1]
 s = json.load(open(p)) if os.path.exists(p) else {}
-cmd = lambda st: '"$HOME/.claude/claudebar/claudebar-hook.sh" ' + st
+H = '"$HOME/.claude/claudebar/claudebar-hook.sh" '
+P = '"$HOME/.claude/claudebar/claudebar-permission.sh"'
 wanted = [
-    ("SessionStart", None, "idle"),
-    ("UserPromptSubmit", None, "working"),
-    ("PreToolUse", "*", "working"),
-    ("PostToolUse", "*", "working"),
-    ("Notification", "permission_prompt", "waiting"),
-    ("Stop", None, "done"),
-    ("SessionEnd", None, "end"),
+    ("SessionStart", None, H + "idle", 5),
+    ("UserPromptSubmit", None, H + "prompt", 5),
+    ("PreToolUse", "*", H + "working", 5),
+    ("PostToolUse", "*", H + "tool", 5),
+    ("PostToolUseFailure", "*", H + "fail", 5),
+    ("PermissionRequest", "*", P, 130),          # waits up to 120 s for Allow / Deny on the bar
+    ("Notification", "permission_prompt", H + "waiting", 5),
+    ("SubagentStart", None, H + "sub-start", 5),
+    ("SubagentStop", None, H + "sub-stop", 5),
+    ("PreCompact", None, H + "compact", 5),
+    ("PostCompact", None, H + "compacted", 5),
+    ("Stop", None, H + "done", 5),
+    ("SessionEnd", None, H + "end", 5),
 ]
+ours = lambda g: any("/.claude/claudebar/" in h.get("command", "") for h in g.get("hooks", []))
 hooks = s.setdefault("hooks", {})
-for ev, matcher, st in wanted:
-    groups = [g for g in hooks.get(ev, []) if not any("claudebar-hook" in h.get("command", "") for h in g.get("hooks", []))]
-    g = {"hooks": [{"type": "command", "command": cmd(st), "timeout": 5}]}
+for ev in list(hooks):                            # drop old Touchbar Claude entries everywhere
+    hooks[ev] = [g for g in hooks[ev] if not ours(g)]
+    if not hooks[ev]: del hooks[ev]
+for ev, matcher, command, timeout in wanted:
+    g = {"hooks": [{"type": "command", "command": command, "timeout": timeout}]}
     if matcher: g = {"matcher": matcher, **g}
-    groups.append(g)
-    hooks[ev] = groups
+    hooks.setdefault(ev, []).append(g)
 # Status line: only claim it if you don't already have one (it prints nothing).
 if "statusLine" not in s:
     s["statusLine"] = {"type": "command", "command": '"$HOME/.claude/claudebar/claudebar-statusline.sh"'}

@@ -1,0 +1,199 @@
+import Cocoa
+
+/// Connecting a Windows PC: the menu shows a one-line PowerShell command; running it on the PC
+/// fetches (once, within 15 minutes, over Tailscale) a script that adds Touchbar Claude's hooks to
+/// that PC's Claude Code settings. Each hook just runs curl.exe (built into Windows) to send the
+/// event to this Mac, so nothing is installed on the PC.
+enum RemoteSetup {
+    static func windowsScript(mac: String, key: String) -> String {
+        """
+        # Touchbar Claude: send this PC's Claude Code session status to the Touch Bar on your Mac.
+        # Adds hooks to %USERPROFILE%\\.claude\\settings.json (a backup is kept next to it).
+        $ErrorActionPreference = 'Stop'
+        $mac = '\(mac)'
+        $key = '\(key)'
+        $dir = Join-Path $env:USERPROFILE '.claude'
+        $path = Join-Path $dir 'settings.json'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $s = $null
+        if (Test-Path $path) {
+          if (-not (Test-Path "$path.claudebar-backup")) { Copy-Item $path "$path.claudebar-backup" }
+          $raw = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)   # UTF-8, so emoji and accents survive
+          if ($raw -and $raw.Trim()) { $s = $raw | ConvertFrom-Json }
+        }
+        if (-not $s) { $s = New-Object PSObject }
+        if (-not ($s.PSObject.Properties.Name -contains 'hooks')) { $s | Add-Member -NotePropertyName hooks -NotePropertyValue (New-Object PSObject) }
+
+        function Add-BarHook($ev, $matcher, $route, $background, $maxTime, $connect, $timeout) {
+          $a = New-Object System.Collections.ArrayList
+          foreach ($x in @('-s', '-m', "$maxTime", '--connect-timeout', "$connect", '-H', "X-TBC-Key: $key", '--data-binary', '@-', "$mac/$route")) { [void]$a.Add($x) }
+          $h = [ordered]@{ type = 'command'; command = 'curl.exe'; args = $a; timeout = $timeout }
+          if ($background) { $h.async = $true }
+          $hl = New-Object System.Collections.ArrayList
+          [void]$hl.Add($h)
+          $g = [ordered]@{}
+          if ($matcher) { $g.matcher = $matcher }
+          $g.hooks = $hl
+          $list = New-Object System.Collections.ArrayList
+          if ($s.hooks.PSObject.Properties.Name -contains $ev) {
+            foreach ($old in @($s.hooks.$ev)) {
+              if (-not ((ConvertTo-Json $old -Depth 20 -Compress) -match 'X-TBC-Key|claudebar-pc')) { [void]$list.Add($old) }
+            }
+            [void]$list.Add($g)
+            $s.hooks.$ev = $list
+          } else {
+            [void]$list.Add($g)
+            $s.hooks | Add-Member -NotePropertyName $ev -NotePropertyValue $list
+          }
+        }
+
+        # Tool updates go in the background (never slow Claude down, even with the Mac away).
+        Add-BarHook 'SessionStart'       $null 'e/idle'      $true  3 2 5
+        Add-BarHook 'UserPromptSubmit'   $null 'e/prompt'    $true  3 2 5
+        Add-BarHook 'PreToolUse'         '*'   'e/working'   $true  3 2 5
+        Add-BarHook 'PostToolUse'        '*'   'e/tool'      $true  3 2 5
+        Add-BarHook 'PostToolUseFailure' '*'   'e/fail'      $true  3 2 5
+        Add-BarHook 'Notification'       'permission_prompt' 'e/waiting' $true 3 2 5
+        Add-BarHook 'SubagentStart'      $null 'e/sub-start' $true  3 2 5
+        Add-BarHook 'SubagentStop'       $null 'e/sub-stop'  $true  3 2 5
+        # These wait briefly (at most 2 s if the Mac can't be reached) so they arrive in order.
+        Add-BarHook 'PreCompact'         $null 'e/compact'   $false 2 1 4
+        Add-BarHook 'PostCompact'        $null 'e/compacted' $false 2 1 4
+        Add-BarHook 'Stop'               $null 'e/done'      $false 2 1 4
+        Add-BarHook 'SessionEnd'         $null 'e/end'       $false 2 1 4
+        # Allow / Deny on the Touch Bar: waits for your answer; gives up in 2 s if the Mac is away.
+        Add-BarHook 'PermissionRequest'  '*'   'ask'         $false 125 2 130
+
+        # Helper: tells the bar each session's title and Remote Control id (so the lanes match the
+        # Claude app's split view on your Mac), plus model and context from the transcript.
+        $bar = Join-Path $dir 'claudebar'
+        New-Item -ItemType Directory -Force -Path $bar | Out-Null
+        $helper = Join-Path $bar 'claudebar-pc.ps1'
+        $helperCode = @'
+        param([string]$Mac, [string]$Key)
+        # Touchbar Claude helper: sends this session's title, Remote Control id, model and context
+        # (from the Claude app's session file and the transcript on this PC) to the Touch Bar.
+        $ErrorActionPreference = 'SilentlyContinue'
+        [Console]::InputEncoding = [Text.Encoding]::UTF8
+        $in = [Console]::In.ReadToEnd() | ConvertFrom-Json
+        $sid = [string]$in.session_id
+        if (-not $sid) { exit 0 }
+        $info = [ordered]@{ session_id = $sid; title = ''; bridge_ids = @(); model = ''; context_tokens = 0; cwd = [string]$in.cwd }
+        $roots = @("$env:APPDATA\\Claude", "$env:LOCALAPPDATA\\Claude")
+        if (Test-Path "$env:LOCALAPPDATA\\Claude-Data") { $roots += @(Get-ChildItem "$env:LOCALAPPDATA\\Claude-Data" -Directory | ForEach-Object { $_.FullName }) }
+        foreach ($r in $roots) {
+          $d = Join-Path $r 'claude-code-sessions'
+          if (-not (Test-Path $d)) { continue }
+          foreach ($m in @(Get-ChildItem $d -Recurse -Filter 'local_*.json' | Select-String -SimpleMatch $sid -List)) {
+            $j = [IO.File]::ReadAllText($m.Path, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            if ($j.cliSessionId -eq $sid -or $j.lastAssistantCliSessionId -eq $sid) {
+              $info.title = [string]$j.title
+              $info.bridge_ids = @($j.bridgeSessionIds | Where-Object { $_ })
+              break
+            }
+          }
+          if ($info.title -or $info.bridge_ids.Count) { break }
+        }
+        $t = [string]$in.transcript_path
+        if ($t -and (Test-Path $t)) {
+          $fs = [IO.File]::Open($t, 'Open', 'Read', 'ReadWrite')
+          $n = [Math]::Min($fs.Length, 400KB)
+          [void]$fs.Seek(-$n, 'End')
+          $buf = New-Object byte[] $n
+          [void]$fs.Read($buf, 0, $n)
+          $fs.Close()
+          $lines = [Text.Encoding]::UTF8.GetString($buf) -split "`n"
+          for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+            $l = $lines[$i]
+            if ($l -notmatch '"type":"assistant"' -or $l -notmatch '"usage"' -or $l -match '"isSidechain":true') { continue }
+            try { $o = $l | ConvertFrom-Json } catch { continue }
+            $u = $o.message.usage
+            $info.model = [string]$o.message.model
+            $info.context_tokens = [int]$u.input_tokens + [int]$u.cache_read_input_tokens + [int]$u.cache_creation_input_tokens
+            break
+          }
+        }
+        $body = [Text.Encoding]::UTF8.GetBytes(($info | ConvertTo-Json -Compress -Depth 5))
+        try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 -Method Post -Uri "$Mac/m" -Headers @{ 'X-TBC-Key' = $Key } -ContentType 'application/json' -Body $body | Out-Null } catch { }
+        '@
+        [IO.File]::WriteAllText($helper, ($helperCode -replace '(?m)^        ', ''), (New-Object System.Text.UTF8Encoding $false))
+
+        function Add-HelperHook($ev) {
+          $a = New-Object System.Collections.ArrayList
+          foreach ($x in @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $helper, '-Mac', $mac, '-Key', $key)) { [void]$a.Add($x) }
+          $h = [ordered]@{ type = 'command'; command = 'powershell.exe'; args = $a; timeout = 20; async = $true }
+          $hl = New-Object System.Collections.ArrayList
+          [void]$hl.Add($h)
+          $g = [ordered]@{ hooks = $hl }
+          $list = New-Object System.Collections.ArrayList
+          foreach ($old in @($s.hooks.$ev)) { [void]$list.Add($old) }
+          [void]$list.Add($g)
+          $s.hooks.$ev = $list
+        }
+        Add-HelperHook 'SessionStart'
+        Add-HelperHook 'UserPromptSubmit'
+        Add-HelperHook 'Stop'
+
+        # Model, context and limits for the bar's info strip (only if you have no status line yet).
+        if (-not ($s.PSObject.Properties.Name -contains 'statusLine')) {
+          $s | Add-Member -NotePropertyName statusLine -NotePropertyValue ([ordered]@{ type = 'command'; command = "curl.exe -s -m 2 --connect-timeout 1 -H `"X-TBC-Key: $key`" --data-binary '@-' $mac/s" })
+        } else {
+          Write-Host 'You already have a status line, so model / context / limits will not show for this PC.'
+        }
+
+        [IO.File]::WriteAllText($path, ($s | ConvertTo-Json -Depth 32), (New-Object System.Text.UTF8Encoding $false))
+        try {
+          Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 -Headers @{ 'X-TBC-Key' = $key } "$mac/ping" | Out-Null
+          Write-Host 'Connected to Touchbar Claude on your Mac.' -ForegroundColor Green
+        } catch {
+          Write-Host "Saved, but couldn't reach your Mac at $mac right now (is Tailscale on there?)." -ForegroundColor Yellow
+        }
+        Write-Host 'Restart your Claude Code sessions on this PC so they pick up the new hooks.'
+        Write-Host "To undo: copy $path.claudebar-backup back over $path."
+        """
+    }
+}
+
+extension AppDelegate {
+    /// Menu: "Connect a Windows PC…"
+    @objc func connectPC(_ sender: Any?) {
+        NSApp.activate(ignoringOtherApps: true)
+        guard let ip = RemoteServer.tailscaleIP() else {
+            let a = NSAlert()
+            a.messageText = "Tailscale isn't connected on this Mac"
+            a.informativeText = "Your PC's sessions reach the Touch Bar over Tailscale, a free private network. Install it on this Mac and on the PC, sign both into the same account, then choose Connect a Windows PC again."
+            a.addButton(withTitle: "Get Tailscale")
+            a.addButton(withTitle: "Cancel")
+            if a.runModal() == .alertFirstButtonReturn, let url = URL(string: "https://tailscale.com/download") {
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+        let code = RemoteServer.shared.openPairing()
+        let command = "irm http://\(ip):\(RemoteServer.port)/pair/\(code) | iex"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(command, forType: .string)
+        let a = NSAlert()
+        a.messageText = "Connect your Windows PC"
+        a.informativeText = """
+        1. On the PC, make sure Tailscale is on and signed into the same account as this Mac.
+        2. Open PowerShell on the PC and run this command (it's on your clipboard, and works once within 15 minutes):
+
+        \(command)
+
+        3. Restart the Claude Code sessions on the PC. Their lanes appear here as soon as they do something.
+
+        If macOS asks whether Touchbar Claude may accept incoming connections, choose Allow.
+        """
+        a.addButton(withTitle: "Done")
+        a.addButton(withTitle: "Copy Again")
+        while a.runModal() == .alertSecondButtonReturn {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(command, forType: .string)
+        }
+    }
+
+    @objc func disconnectPC(_ sender: Any?) {
+        RemoteServer.shared.disconnect()
+    }
+}
