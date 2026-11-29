@@ -21,6 +21,32 @@ sid=$(field session_id | tr -cd 'A-Za-z0-9_-')
 [ -z "$sid" ] && [ -n "${CLAUDEBAR_REMOTE:-}" ] && exit 0      # relayed event without a session: ignore
 [ -z "$sid" ] && sid=default
 tool=$(field tool_name | tr -cd 'A-Za-z0-9_.-')
+# Shell tools: note which program the command runs ("Bash:grep"), so the bar can show reading,
+# searching or fetching instead of a generic command. Only the program's name is kept: the
+# first one that does real work, past `cd dir &&`, `FOO=1`, `sudo`, comments and the like.
+case "$tool" in
+  Bash|PowerShell)
+    prog=$(field tool_input.command | head -c 4000 | tr ';|&(){}`\r' '\n\n\n\n\n\n\n\n' | awk '
+      BEGIN { skip = "|sudo|time|timeout|env|command|builtin|exec|nohup|nice|xcrun|then|do|else|elif|!|=|"
+              ctl  = "|for|while|until|if|case|select|function|fi|done|esac|[|[[|test|"
+              weak = "|cd|pushd|popd|export|set|unset|source|.|echo|printf|sleep|true|false|:|local|declare|trap|exit|return|wait|clear|set-location|sl|write-host|write-output|" }
+      { gsub("[\"\047]", "")
+        for (i = 1; i <= NF; i++) {
+          w = tolower($i)
+          if (w ~ /^#/) { i = NF + 1; break }
+          if (w ~ /^[a-z_][a-z0-9_]*=/ || w ~ /^\$/ || w ~ /^[0-9.]+[smh]?$/ || index(skip, "|" w "|")) continue
+          break
+        }
+        if (i > NF || index(ctl, "|" w "|")) next
+        sub(/.*[\/\\]/, "", w); sub(/\.exe$/, "", w)
+        if (w == "cat" && $0 ~ /(^|[^0-9&])>/) w = "tee"          # cat > file: writing, not reading
+        if (index(weak, "|" w "|")) { if (first == "") first = w; next }
+        print w; found = 1; exit
+      }
+      END { if (!found && first != "") print first }' | tr -cd 'a-z0-9_.+-' | cut -c1-24)
+    [ -n "$prog" ] && tool="$tool:$prog"
+    ;;
+esac
 f="$dir/$sid"
 now=$(date +%s)
 logstat() {

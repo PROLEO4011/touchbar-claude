@@ -51,6 +51,7 @@ final class StatusModel {
     static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar/sessions")
     static let doneHold: Double = 60         // wave the flag this long, then go back to idle
     static let staleWorking: Double = 20 * 60
+    static let toolLinger: Double = 1.2      // a tool that just finished keeps showing this long
 
     private(set) var mood: Mood = .idle
     private(set) var animStart = CACurrentMediaTime()

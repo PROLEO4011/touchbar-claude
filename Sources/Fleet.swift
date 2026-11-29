@@ -47,6 +47,9 @@ final class Fleet {
     /// Sessions on screen in the app (every pane, split or not); nil when the layout is unknown.
     /// Sessions that aren't on screen only show on the bar while they need you.
     private(set) var visible: Set<String>?
+    /// When each session's last tool was seen to finish, by this app's clock: the hook's clock
+    /// only has whole seconds, too coarse for holding a split-second tool on screen.
+    private(set) var toolEnded: [String: (key: String, at: Double)] = [:]
     private var dead: Set<String> = []
     private var lastSlow = 0.0
     private let reader = TranscriptReader()
@@ -63,6 +66,11 @@ final class Fleet {
         readFails(now)
         readAsks(now)
         let alive = sessions.filter { !dead.contains($0.id) }
+        for s in alive where s.tool.isEmpty && !s.recent.isEmpty {
+            let key = "\(s.recent) \(s.streak) \(s.updated)"
+            if toolEnded[s.id]?.key != key { toolEnded[s.id] = (key, now) }
+        }
+        toolEnded = toolEnded.filter { id, _ in alive.contains { $0.id == id } }
         order = order.filter { id in alive.contains { $0.id == id } }
         for s in alive.sorted(by: { $0.since < $1.since }) where !order.contains(s.id) { order.append(s.id) }
         return alive
@@ -261,9 +269,12 @@ extension StatusModel {
         var failedTool = ""
         if let s {
             sc.tool = ToolKind.of(s.tool)
-            // A run of the same tool (edit, edit, edit...): keep showing it while Claude writes the
-            // next one, instead of flicking back to thinking between each quick run.
-            if s.tool.isEmpty, s.streak >= 2, !s.recent.isEmpty, sc.mood == .working, now - s.updated < 20 {
+            // A tool that just finished stays up for a moment (a read or an edit takes a split
+            // second, too quick to see), and a run of the same tool (edit, edit, edit...) keeps
+            // showing while Claude writes the next one, instead of flicking back to thinking.
+            let justEnded = fleet.toolEnded[s.id].map { now - $0.at < Self.toolLinger } ?? false
+            if s.tool.isEmpty, !s.recent.isEmpty, sc.mood == .working,
+               justEnded || (s.streak >= 2 && now - s.updated < 20) {
                 sc.tool = ToolKind.of(s.recent)
                 let thinking = short ? Self.shortLabel(for: "") : Self.label(for: "")
                 if sc.subtitle.hasPrefix(thinking) {

@@ -12,6 +12,10 @@ enum ToolKind {
     /// One table for every tool: which animation it gets, and how the bar names it
     /// (long for the single view, short for lanes).
     static func describe(_ tool: String) -> (kind: ToolKind, long: String, short: String) {
+        // "Bash:grep": a shell command, named by the program it runs (see claudebar-hook.sh).
+        if let c = tool.firstIndex(of: ":"), ["Bash", "PowerShell"].contains(tool[..<c]) {
+            return shell(String(tool[tool.index(after: c)...]))
+        }
         switch tool {
         case "": return (.think, "Thinking", "Thinking")
         case "Bash", "BashOutput", "KillShell", "PowerShell", "Monitor": return (.command, "Running a command", "Command")
@@ -41,6 +45,39 @@ enum ToolKind {
                 return (.tool, "Using \(pretty)", "Tool")
             }
             return (.tool, "Using \(tool)", "Tool")
+        }
+    }
+
+    /// What a shell command is up to, judged by its program (macOS/Linux names and PowerShell's).
+    /// Claude does most of its reading and searching through the shell, so this is what makes
+    /// those show as reading and searching rather than one long "Running a command".
+    private static func shell(_ p: String) -> (kind: ToolKind, long: String, short: String) {
+        switch p {
+        case "cat", "head", "tail", "less", "more", "bat", "nl", "wc", "sed", "jq", "xxd", "hexdump", "od",
+             "strings", "file", "stat", "diff", "cmp", "plutil", "get-content", "gc", "type":
+            return (.read, "Reading files", "Reading")
+        case "grep", "egrep", "fgrep", "rg", "ag", "ack", "awk", "find", "fd", "ls", "tree", "du", "locate",
+             "mdfind", "which", "whereis", "where", "select-string", "sls", "get-childitem", "gci", "dir",
+             "get-item", "test-path", "get-command":
+            return (.search, "Searching files", "Searching")
+        case "curl", "wget", "http", "invoke-webrequest", "iwr", "invoke-restmethod", "irm", "ping", "nslookup",
+             "dig", "ssh", "scp", "rsync", "test-netconnection":
+            return (.web, "Reaching the network", "Network")
+        case "gh": return (.web, "Talking to GitHub", "GitHub")
+        case "tee", "cp", "mv", "rm", "rmdir", "mkdir", "touch", "chmod", "chown", "ln", "patch", "unzip", "tar",
+             "zip", "ditto", "new-item", "ni", "remove-item", "copy-item", "move-item", "rename-item",
+             "set-content", "add-content", "out-file", "expand-archive":
+            return (.build, "Changing files", "Files")
+        case "make", "cmake", "swiftc", "swift", "xcodebuild", "cargo", "go", "gcc", "g++", "clang", "tsc",
+             "msbuild", "dotnet", "gradle", "mvn", "javac", "rustc":
+            return (.build, "Building", "Building")
+        case "git": return (.command, "Using git", "git")
+        case "pytest", "jest", "vitest", "mocha", "rspec", "phpunit": return (.command, "Running tests", "Tests")
+        case "npm", "npx", "yarn", "pnpm", "bun", "pip", "pip3", "uv", "brew": return (.command, "Running \(p)", p)
+        case "python", "python3", "node", "ruby", "perl", "php", "deno", "osascript", "pwsh", "powershell",
+             "bash", "sh", "zsh":
+            return (.command, "Running a script", "Script")
+        default: return (.command, "Running a command", "Command")
         }
     }
 }
