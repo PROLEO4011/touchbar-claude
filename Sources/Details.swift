@@ -44,15 +44,34 @@ struct PendingPrompt: Equatable {
     var header = ""               // question: its short tag
     var question = ""
     var options: [String] = []    // button labels, in order
-    var multi = false             // question: pick any number, then Done
-    var count = 1                 // question: how many questions it asks (the bar shows the first)
+    var multi = false             // question: pick any number, then Submit
+    var details: [String] = []    // question: each option's description (the app shows it with the option)
+    var count = 1                 // question: how many questions it asks
+    var index = 0                 // question: which of them this is
+    var parts: [PendingPrompt] = []   // question: every one of them, in order
 
-    /// From AskUserQuestion's input.
+    /// From AskUserQuestion's input (the first question, with the rest in `parts`).
     static func question(id: String, input: [String: Any]) -> PendingPrompt? {
-        guard let qs = input["questions"] as? [[String: Any]], let q = qs.first, let text = q["question"] as? String else { return nil }
-        let opts = (q["options"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }
-        return PendingPrompt(kind: .question, id: id, header: q["header"] as? String ?? "", question: text,
-                             options: opts, multi: q["multiSelect"] as? Bool ?? false, count: qs.count)
+        let qs = (input["questions"] as? [[String: Any]] ?? []).compactMap { q -> PendingPrompt? in
+            guard let text = q["question"] as? String else { return nil }
+            let opts = q["options"] as? [[String: Any]] ?? []
+            return PendingPrompt(kind: .question, id: id, header: q["header"] as? String ?? "", question: text,
+                                 options: opts.compactMap { $0["label"] as? String },
+                                 multi: q["multiSelect"] as? Bool ?? false,
+                                 details: opts.compactMap { $0["label"] == nil ? nil : ($0["description"] as? String ?? "") })
+        }
+        guard var first = qs.first else { return nil }
+        first.count = qs.count
+        first.parts = qs
+        return first
+    }
+
+    /// The `i`th of a question's parts (itself for a next-step box or a single question).
+    func step(_ i: Int) -> PendingPrompt {
+        guard kind == .question, parts.indices.contains(i), i > 0 else { return self }
+        var p = parts[i]
+        p.count = count; p.index = i; p.parts = parts
+        return p
     }
 
     /// From the next-step box's input (the app's wrap-up call); nil when it asks nothing.

@@ -18,12 +18,18 @@ enum Assist {
     }
 
     /// Sends a request; `done` runs on the main thread with whether it worked, and why not.
-    static func send(_ req: [String: Any], timeout: Double = 4, done: @escaping (Bool, String) -> Void) {
+    static func send(_ req: [String: Any], timeout: Double = 12, done: @escaping (Bool, String) -> Void) {
         let id = "\(Int(Date().timeIntervalSince1970 * 1000))-\(Int.random(in: 1000...9999))"
         let reqURL = dir.appendingPathComponent("\(id).req"), resURL = dir.appendingPathComponent("\(id).res")
         DispatchQueue.global(qos: .userInitiated).async {
             let fm = FileManager.default
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            // Answers nobody waited for (a press that outlasted its wait) are only clutter.
+            for f in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+            where f.pathExtension == "res" {
+                let m = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if Date().timeIntervalSince(m) > 60 { try? fm.removeItem(at: f) }
+            }
             guard let data = try? JSONSerialization.data(withJSONObject: req) else { return }
             let tmp = dir.appendingPathComponent("\(id).tmp")             // whole files only: write, then rename
             try? data.write(to: tmp)

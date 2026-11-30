@@ -98,6 +98,33 @@ enum Feedback {
         return img
     }
 
+    /// The tick of a pick-any option, centred on `p`: an empty ring, or a white disc with a check
+    /// in `ink` (drawn by hand: a one-colour symbol fills the check in and centres by guesswork).
+    static func tick(_ c: CGContext, at p: CGPoint, on: Bool, ink: CGColor? = nil) {
+        let r: CGFloat = 5.5
+        c.saveGState()
+        if on {
+            c.setFillColor(.white)
+            c.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r))
+            c.setStrokeColor(ink ?? clayColor); c.setLineWidth(1.6); c.setLineCap(.round); c.setLineJoin(.round)
+            c.move(to: CGPoint(x: p.x - 2.6, y: p.y + 0.1))                 // flipped: y grows downwards
+            c.addLine(to: CGPoint(x: p.x - 0.8, y: p.y + 2.0))
+            c.addLine(to: CGPoint(x: p.x + 2.7, y: p.y - 2.1))
+            c.strokePath()
+        } else {
+            c.setStrokeColor(CGColor(gray: 1, alpha: 0.8)); c.setLineWidth(1.3)
+            c.strokeEllipse(in: CGRect(x: p.x - r + 0.65, y: p.y - r + 0.65, width: 2 * r - 1.3, height: 2 * r - 1.3))
+        }
+        c.restoreGState()
+    }
+    static let tickRoom: CGFloat = 16          // the tick (11) and the gap before the label (5)
+
+    /// Halfway up the capitals of a line of text drawn at `y` (where a tick beside it centres).
+    static func capMiddle(_ y: CGFloat, size: CGFloat, weight: NSFont.Weight) -> CGFloat {
+        let f = NSFont.systemFont(ofSize: size, weight: weight)
+        return y + f.ascender - f.capHeight / 2
+    }
+
     /// A small SF Symbol, white at the given opacity.
     static func symbol(_ c: CGContext, _ name: String, at p: CGPoint, size: CGFloat, alpha: CGFloat) {
         guard let img = symbolImage(name, size: size) else { return }

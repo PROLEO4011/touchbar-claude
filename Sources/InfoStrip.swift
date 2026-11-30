@@ -11,7 +11,10 @@ struct InfoChip {
     var key: Int? = nil           // a button: which of the open prompt's options it is
     var primary = false           // the button Claude recommends (a next-step box's first)
 
+    var picked = false            // a pick-any option you've ticked
+    var check = false             // a pick-any option (shows a tick, empty until ticked)
     static let stopKey = -1       // the "Hold to stop" key of a working session
+    static let submitKey = -2     // a pick-any question's Submit
 }
 
 enum InfoStrip {
@@ -23,7 +26,7 @@ enum InfoStrip {
     private static let clay = CGColor(srgbRed: 0.85, green: 0.47, blue: 0.34, alpha: 1)
 
     static func chips(_ d: SessionDetails?, _ l: Limits?, _ s: DayStats, loading: Bool = false,
-                      prompt: PendingPrompt? = nil, canStop: Bool = false) -> [InfoChip] {
+                      prompt: PendingPrompt? = nil, picked: Set<Int> = [], canStop: Bool = false) -> [InfoChip] {
         var out: [InfoChip] = []
         if canStop { out.append(InfoChip(label: "", value: "Hold to stop", key: InfoChip.stopKey)) }
         // An open question or next-step box comes first: its question, a key per option, then
@@ -32,11 +35,16 @@ enum InfoStrip {
             var tag = "CLAUDE ASKS"
             if p.kind == .question {
                 tag = (p.header.isEmpty ? "QUESTION" : p.header.uppercased()) + (p.multi ? " · PICK ANY" : " · PICK ONE")
-                if p.count > 1 { tag += " · 1/\(p.count)" }
+                if p.multi && !picked.isEmpty { tag += " · \(picked.count) TICKED" }
+                if p.count > 1 { tag += " · \(p.index + 1)/\(p.count)" }
             }
             out.append(InfoChip(label: tag, value: p.question, wide: true))
             for (i, o) in p.options.enumerated() {
-                out.append(InfoChip(label: "", value: o, key: i, primary: i == 0 && p.kind == .nextStep))
+                out.append(InfoChip(label: "", value: o, key: i, primary: i == 0 && p.kind == .nextStep,
+                                    picked: picked.contains(i), check: p.kind == .question && p.multi))
+            }
+            if p.kind == .question && p.multi {
+                out.append(InfoChip(label: "", value: "Submit", key: InfoChip.submitKey, primary: !picked.isEmpty))
             }
             if !p.recap.isEmpty { out.append(InfoChip(label: "SUMMARY", value: p.recap, wide: true)) }
             out.append(InfoChip(label: "", value: "SESSION", section: true))
@@ -87,7 +95,7 @@ enum InfoStrip {
         for (i, ch) in chips.enumerated() {
             let w: CGFloat
             if ch.key != nil {
-                w = min(200, max(ch.key == InfoChip.stopKey ? 112 : 84, width(ch.value, keyFont) + 24))   // room for "Sending…"
+                w = min(200, max(ch.key == InfoChip.stopKey ? 112 : 84, width(ch.value, keyFont) + 24 + (ch.check ? Feedback.tickRoom : 0)))   // room for "Sending…"
             } else {
                 let vw = width(ch.value, ch.section ? labelFont : valueFont) + (ch.gauge != nil ? gaugeW + 7 : 0)
                 w = min(ch.wide ? 2400 : 170, max(width(ch.label, labelFont), vw)) + (ch.section ? 14 : 0)
@@ -125,7 +133,7 @@ enum InfoStrip {
                 c.saveGState()
                 if let sk = sendingKey, sk != k { c.setAlpha(0.4) }          // the other answers wait
                 if down { c.translateBy(x: r.midX, y: r.midY); c.scaleBy(x: 0.94, y: 0.94); c.translateBy(x: -r.midX, y: -r.midY) }
-                c.setFillColor(ch.primary ? clay.copy(alpha: down ? 0.75 : 0.55)! : CGColor(gray: 1, alpha: down ? 0.38 : 0.2))
+                c.setFillColor(ch.primary || ch.picked ? clay.copy(alpha: down ? 0.75 : 0.55)! : CGColor(gray: 1, alpha: down ? 0.38 : 0.2))
                 let shape = CGPath(roundedRect: r, cornerWidth: 6, cornerHeight: 6, transform: nil)
                 c.addPath(shape); c.fillPath()
                 var label = ch.value
@@ -139,8 +147,11 @@ enum InfoStrip {
                     c.restoreGState()
                     label = stopHold >= 0.98 ? "Stopping" : "Keep holding…"
                 }
-                let tw = min(width(label, keyFont), r.width - 12)
-                text(label, keyFont, .white, at: NSPoint(x: r.midX - tw / 2, y: r.midY - 8), maxWidth: r.width - 12)
+                let box: CGFloat = ch.check && sendingKey != k ? Feedback.tickRoom : 0
+                let tw = min(width(label, keyFont), r.width - 12 - box)
+                let x0 = r.midX - (tw + box) / 2, ty = r.midY - 8   // tick and label, centred together
+                if box > 0 { Feedback.tick(c, at: CGPoint(x: x0 + 5.5, y: Feedback.capMiddle(ty, size: 12, weight: .semibold)), on: ch.picked) }
+                text(label, keyFont, .white, at: NSPoint(x: x0 + box, y: ty), maxWidth: r.width - 12 - box)
                 c.restoreGState()
                 continue
             }

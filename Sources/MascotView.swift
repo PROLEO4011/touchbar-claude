@@ -43,6 +43,9 @@ final class MascotView: NSView {
     /// An answer or Stop on its way to the Claude app (pressing takes Assist a moment): which key,
     /// and since when. Further taps wait until it's done, so one tap is one press.
     private var sending: (key: Int, at: Double)?
+    /// Answering a question from the bar: which of its parts you're on, and what you've ticked.
+    private var promptStep: [String: Int] = [:]
+    private var ticked: [String: Set<Int>] = [:]
     private var isSending: Bool { sending.map { now - $0.at < 6 } ?? false }
     // A question being answered on the bar: which one, answers so far, current multiple-choice picks.
     private var quiz: (askID: String, index: Int, answers: [String: String], picked: Set<Int>)?
@@ -91,12 +94,20 @@ final class MascotView: NSView {
 
     private func closeInfo() { detailsUntil = 0; model.focusOverride = nil }
 
-    private func infoChips() -> [InfoChip] {
+    func infoChips() -> [InfoChip] {
         let (d, l, loading) = model.detailInfo()
         let focus = model.focusSession
-        let prompt = focus.flatMap { model.pending(for: $0) }
+        let cur = currentPrompt()
         let busy = focus.map { $0.state == "working" || $0.state == "compacting" } ?? false
-        return InfoStrip.chips(d, l, DayStats.today(), loading: loading, prompt: prompt, canStop: busy && Assist.ready)
+        return InfoStrip.chips(d, l, DayStats.today(), loading: loading, prompt: cur?.p,
+                               picked: cur.map { ticked[$0.key] ?? [] } ?? [], canStop: busy && Assist.ready)
+    }
+
+    /// The open prompt of the session the info is about, at the part you're answering.
+    private func currentPrompt() -> (s: StatusModel.Session, p: PendingPrompt, key: String)? {
+        guard let s = model.focusSession, let base = model.pending(for: s) else { return nil }
+        let key = s.id + base.id
+        return (s, base.step(promptStep[key] ?? 0), key)
     }
 
     // MARK: Layout & hit testing
@@ -241,6 +252,8 @@ final class MascotView: NSView {
             break
         case .key(let i) where i == InfoChip.stopKey:
             if scroller.moved < 8 { flash = ("Hold to stop", false, now) }   // a tap only says how
+        case .key(let i) where i == InfoChip.submitKey:
+            if scroller.moved < 8 { submitPrompt() }
         case .key(let i):
             if scroller.moved < 8 { pressPromptKey(i) }       // a tap, not the start of a swipe
         case .tray:
@@ -268,7 +281,7 @@ final class MascotView: NSView {
     /// button in the Claude app. Without it (or if it can't find the button), the Claude app comes
     /// forward on that session so you can press it there.
     private func pressPromptKey(_ i: Int) {
-        guard !isSending, let s = model.focusSession, let p = model.pending(for: s), p.options.indices.contains(i) else { return }
+        guard !isSending, let (s, p, key) = currentPrompt(), p.options.indices.contains(i) else { return }
         model.attention.markSeen(s.id)
         guard Assist.ready else {
             model.activateFocusApp(sid: s.id)
@@ -276,17 +289,60 @@ final class MascotView: NSView {
             return
         }
         sending = (i, now)
-        Assist.send(["op": "press", "label": p.options[i], "context": [p.question, model.fleet.label(s.id)]]) { [weak self] ok, _ in
+        // In the app a pick-any option is a checkbox named with its description too ("Red First
+        // option"); other answers go by their label alone. Try the likelier first.
+        let name = p.options[i], detail = p.details.indices.contains(i) ? p.details[i] : ""
+        let full = detail.isEmpty ? name : "\(name) \(detail)"
+        pressAny(p.multi ? [full, name] : [name, full], near: p.question) { [weak self] ok in
             guard let self else { return }
             self.sending = nil
-            if ok {
-                self.model.attention.answered.insert(s.id + p.id)
-                self.flash = ("Sent", true, self.now)
-                self.closeInfo()
+            guard ok else { return self.failed(s) }
+            if p.kind == .question && p.multi {                // ticked (or unticked): more can follow
+                self.ticked[key, default: []].formSymmetricDifference([i])
             } else {
-                self.flash = ("Do it in the app", false, self.now)
-                self.model.activateFocusApp(sid: s.id)
+                self.advance(s, p, key)
             }
+        }
+    }
+
+    /// A pick-any question's Submit.
+    private func submitPrompt() {
+        guard !isSending, let (s, p, key) = currentPrompt(), Assist.ready else { return }
+        sending = (InfoChip.submitKey, now)
+        pressAny(["Submit"], near: p.question) { [weak self] ok in
+            guard let self else { return }
+            self.sending = nil
+            ok ? self.advance(s, p, key) : self.failed(s)
+        }
+    }
+
+    /// One part answered: on to the next part, or done.
+    private func advance(_ s: StatusModel.Session, _ p: PendingPrompt, _ key: String) {
+        ticked[key] = nil
+        if p.kind == .question && p.index + 1 < p.count {
+            promptStep[key] = p.index + 1
+            flash = ("Next question", true, now)
+        } else {
+            model.attention.answered.insert(key)
+            flash = ("Sent", true, now)
+            closeInfo()
+        }
+    }
+
+    private func failed(_ s: StatusModel.Session) {
+        flash = ("Do it in the app", false, now)
+        model.activateFocusApp(sid: s.id)
+    }
+
+    /// Asks Assist to press the first of `labels` it finds next to the question. The question alone
+    /// tells the right button apart (it sits right by its answers), so Assist only looks a few
+    /// levels up: much quicker than searching for the pane too.
+    private func pressAny(_ labels: [String], near question: String, done: @escaping (Bool) -> Void) {
+        var rest = labels.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+        guard !rest.isEmpty else { return done(false) }
+        let label = rest.removeFirst()
+        Assist.send(["op": "press", "label": label, "context": [question], "levels": 6]) { [weak self] ok, _ in
+            if ok || rest.isEmpty { done(ok) } else { self?.pressAny(rest, near: question, done: done) }
         }
     }
 
@@ -423,29 +479,5 @@ final class MascotView: NSView {
                        stopHold: stopHoldProgress, sendingKey: isSending ? sending?.key : nil, t: now)
         c.restoreGState()
         Feedback.key(c, infoKey, symbol: "xmark", pressed: isPressed(.info))
-    }
-
-    // MARK: Accessibility (VoiceOver reads what the bar shows)
-
-    override func isAccessibilityElement() -> Bool { true }
-    override func accessibilityRole() -> NSAccessibility.Role? { .button }
-    override func accessibilityPerformPress() -> Bool { onTap?(CGPoint(x: 20, y: 15)); return true }
-
-    override func accessibilityLabel() -> String? {
-        if compact { let s = model.scene(); return "Claude: \(s.title), \(s.subtitle)" }
-        if mode == .ask, let ask = model.fleet.asks.first, let q = ask.questions.first {
-            return "Claude asks: \(q.question) Options: \(q.options.joined(separator: ", "))."
-        }
-        if mode == .ask, let ask = model.fleet.asks.first {
-            return "Claude asks to allow \(ask.tool): \(ask.summary). Tap Deny, or hold Allow for a second."
-        }
-        if showingDetails {
-            return infoChips().map { $0.section ? $0.value : "\($0.label.capitalized) \($0.value)" }.joined(separator: ", ")
-        }
-        if mode == .lanes {
-            return model.lanes().map { "\($0.title): \($0.subtitle)" }.joined(separator: "; ")
-        }
-        let s = model.scene()
-        return "Claude: \(s.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))), \(s.subtitle)"
     }
 }

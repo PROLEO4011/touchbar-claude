@@ -7,7 +7,7 @@ enum QuestionPanel {
     typealias Question = (header: String, question: String, options: [String], multi: Bool)
     private static let clay = CGColor(srgbRed: 0.85, green: 0.47, blue: 0.34, alpha: 1)
     private static let keyFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
-    private static let textMin: CGFloat = 150          // room kept for the question itself
+    private static let textMin: CGFloat = 120          // room kept for the question (a long one glides along)
 
     /// Key rectangles for the options (and Done, for multiple choice), right-aligned.
     static func layout(_ b: CGRect, _ q: Question) -> (options: [CGRect], done: CGRect?, textEnd: CGFloat) {
@@ -15,7 +15,7 @@ enum QuestionPanel {
         var labels = q.options.prefix(4).map { $0 }
         if q.multi { labels.append("Done") }
         guard !labels.isEmpty else { return ([], nil, b.maxX - 6) }
-        var widths = labels.map { min(150, max(56, width($0) + 22)) }
+        var widths = labels.enumerated().map { i, l in min(170, max(56, width(l) + 22 + (q.multi && i < q.options.count ? Feedback.tickRoom : 0))) }
         let room = b.maxX - 3 - (b.minX + 50 + textMin + 8)
         let total = widths.reduce(0, +) + gap * CGFloat(widths.count - 1)
         if total > room {                                   // squeeze evenly; labels truncate
@@ -75,11 +75,11 @@ enum QuestionPanel {
         c.setFillColor(selected ? clay : CGColor(gray: 1, alpha: pressed ? 0.38 : 0.2))
         c.addPath(CGPath(roundedRect: r, cornerWidth: 6, cornerHeight: 6, transform: nil)); c.fillPath()
         let color: NSColor = accent ? NSColor(srgbRed: 1, green: 0.66, blue: 0.52, alpha: 1) : .white
-        let box: CGFloat = check ? 14 : 0                     // pick-any options: a checkbox shows it toggles
+        let box: CGFloat = check ? Feedback.tickRoom : 0     // pick-any options: a tick shows it toggles
         let w = min(width(text), r.width - 12 - box)
-        let x0 = r.midX - (w + box) / 2
-        if check { Feedback.symbol(c, selected ? "checkmark.circle.fill" : "circle", at: CGPoint(x: x0, y: r.midY - 6), size: 10, alpha: 0.9) }
-        BarText.draw(text, size: 12, weight: .semibold, color: color, at: NSPoint(x: x0 + box, y: r.midY - 8), maxWidth: r.width - 12 - box)
+        let x0 = r.midX - (w + box) / 2, ty = r.midY - 8      // the tick and label, centred together
+        if check { Feedback.tick(c, at: CGPoint(x: x0 + 5.5, y: Feedback.capMiddle(ty, size: 12, weight: .semibold)), on: selected) }
+        BarText.draw(text, size: 12, weight: .semibold, color: color, at: NSPoint(x: x0 + box, y: ty), maxWidth: r.width - 12 - box)
         c.restoreGState()
     }
 
