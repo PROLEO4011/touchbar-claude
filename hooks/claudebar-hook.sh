@@ -159,6 +159,11 @@ case "$event" in
     [ -z "$tool" ] && tool=$ptool          # the Notification hook doesn't say which tool
     ;;
   compact)
+    # A compaction nobody asked for, starting while the session is idle (finished, or nothing
+    # for 5 minutes), is housekeeping rather than something you're waiting on: don't show it.
+    if [ "$(field trigger)" != "manual" ] && { [ $busy = 0 ] || [ $((now - ${_up:-$now})) -gt 300 ]; }; then
+      exit 0
+    fi
     state=compacting; tool=""
     ;;
   compacted)

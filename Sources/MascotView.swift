@@ -16,6 +16,7 @@ final class MascotView: NSView {
     var onTap: ((CGPoint) -> Void)?
     var onLongPress: ((CGPoint) -> Void)?
     var onDoubleTap: ((CGPoint) -> Void)?
+    var onTouchDown: (() -> Void)?      // a finger landed: time to redraw faster
 
     static let holdTime = 0.45          // tray icon: hold for info
     static let allowHoldTime = 1.2      // hold to approve a permission prompt
@@ -40,6 +41,11 @@ final class MascotView: NSView {
     var detailsUntil = 0.0
     private var infoOpenedAt = 0.0
     var showingDetails: Bool { !compact && now < detailsUntil }
+    /// Something is following a finger or still moving from one (a press, a drag, a glide, the
+    /// strip sliding in): the bar redraws at 60 fps then, and at 30 the rest of the time.
+    var wantsFastFrames: Bool {
+        press != nil || !scroller.isSettled || (showingDetails && now - infoOpenedAt < 0.4)
+    }
     private var now: Double { CACurrentMediaTime() }
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
@@ -77,8 +83,8 @@ final class MascotView: NSView {
     private func closeInfo() { detailsUntil = 0; model.focusOverride = nil }
 
     private func infoChips() -> [InfoChip] {
-        let (d, l) = model.detailInfo()
-        return InfoStrip.chips(d, l, DayStats.today())
+        let (d, l, loading) = model.detailInfo()
+        return InfoStrip.chips(d, l, DayStats.today(), loading: loading)
     }
 
     // MARK: Layout & hit testing
@@ -140,6 +146,7 @@ final class MascotView: NSView {
         let tg = target(at: p)
         press = Press(target: tg, start: now, point: p)
         drain = nil
+        onTouchDown?()
         if showingDetails { detailsUntil = now + Self.infoIdleClose; touchedSinceOpen = true }
         if tg == .scroll { scroller.begin(at: p.x, t: now) }
     }
@@ -148,7 +155,10 @@ final class MascotView: NSView {
         guard var pr = press, let t = event.touches(matching: .moved, in: self).first else { return }
         pr.point = t.location(in: self)
         press = pr
-        if pr.target == .scroll { scroller.move(to: pr.point.x, t: now) }
+        if pr.target == .scroll {
+            scroller.move(to: pr.point.x, t: now)
+            needsDisplay = true                  // follow the finger now, not at the next frame tick
+        }
         // Sliding off the Allow key lets go of it.
         if pr.target == .allow, !AskPanel.layout(bounds).allow.insetBy(dx: -24, dy: -24).contains(pr.point) {
             release(cancelled: true)
@@ -319,7 +329,7 @@ final class MascotView: NSView {
 
     private func drawInfo(_ c: CGContext) {
         let mini = NSRect(x: 0, y: 0, width: 46, height: bounds.height)
-        Renderer.draw(c, bounds: mini, scene: model.scene(), compact: true)
+        Renderer.draw(c, bounds: mini, scene: model.infoScene(), compact: true)
         if isPressed(.main) { Feedback.highlight(c, mini.insetBy(dx: 1, dy: 1)) }
         let area = infoArea
         let chips = infoChips()

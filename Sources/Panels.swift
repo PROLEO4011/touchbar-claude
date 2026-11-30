@@ -2,18 +2,57 @@ import Cocoa
 
 /// Small text helper shared by the panels (flipped views, so y grows downward).
 enum BarText {
+    /// Each label is laid out once, into an image, and reused while it reads the same: laying
+    /// text out was the costliest part of a frame, and the bar redraws 30-60 times a second.
+    /// Opacity is applied when drawing, so a label fading in doesn't make new images.
+    private static var cache: [String: NSImage] = [:]
+
     static func draw(_ s: String, size: CGFloat, weight: NSFont.Weight = .regular, color: NSColor = .white,
                      at p: NSPoint, maxWidth: CGFloat = .greatestFiniteMagnitude, mono: Bool = false) {
+        guard !s.isEmpty else { return }
+        let c = color.usingColorSpace(.sRGB) ?? color
+        let solid = c.withAlphaComponent(1)
+        let bounded = maxWidth < .greatestFiniteMagnitude
+        let key = "\(s)\u{1}\(size)\u{1}\(weight.rawValue)\u{1}\(solid.redComponent),\(solid.greenComponent),\(solid.blueComponent)\u{1}\(bounded ? Int(max(0, maxWidth).rounded()) : -1)\u{1}\(mono)"
+        let img: NSImage
+        if let hit = cache[key] { img = hit } else {
+            guard let made = render(s, size: size, weight: weight, color: solid, maxWidth: bounded ? max(0, maxWidth.rounded()) : nil, mono: mono) else { return }
+            if cache.count > 400 { cache.removeAll() }
+            cache[key] = made
+            img = made
+        }
+        img.draw(in: NSRect(origin: p, size: img.size), from: .zero, operation: .sourceOver,
+                 fraction: c.alphaComponent, respectFlipped: true, hints: nil)
+    }
+
+    /// Draws the label the way it always was drawn (truncating at maxWidth), at 2x for the Touch Bar.
+    private static func render(_ s: String, size: CGFloat, weight: NSFont.Weight, color: NSColor,
+                               maxWidth: CGFloat?, mono: Bool) -> NSImage? {
         let para = NSMutableParagraphStyle()
         para.lineBreakMode = .byTruncatingTail
         let font = mono ? NSFont.monospacedSystemFont(ofSize: size, weight: weight) : NSFont.systemFont(ofSize: size, weight: weight)
         let a = NSAttributedString(string: s, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: para])
-        if maxWidth < .greatestFiniteMagnitude {
-            a.draw(with: NSRect(x: p.x, y: p.y, width: max(0, maxWidth), height: size + 5),
-                   options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        let natural = a.size()
+        let box = NSSize(width: ceil(maxWidth ?? natural.width), height: ceil(maxWidth == nil ? natural.height : size + 5))
+        guard box.width >= 1, box.height >= 1,
+              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(box.width * 2), pixelsHigh: Int(box.height * 2),
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let cg = NSGraphicsContext(bitmapImageRep: rep)?.cgContext else { return nil }
+        rep.size = box
+        cg.scaleBy(x: 2, y: 2)
+        cg.translateBy(x: 0, y: box.height); cg.scaleBy(x: 1, y: -1)        // flipped, like the bar
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
+        if maxWidth != nil {
+            a.draw(with: NSRect(origin: .zero, size: box), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
         } else {
-            a.draw(at: p)
+            a.draw(at: .zero)
         }
+        NSGraphicsContext.restoreGraphicsState()
+        let img = NSImage(size: box)
+        img.addRepresentation(rep)
+        return img
     }
 
     static func width(_ s: String, size: CGFloat, weight: NSFont.Weight = .regular) -> CGFloat {
@@ -46,12 +85,23 @@ enum Feedback {
         return CGRect(x: x - w, y: b.minY + 1, width: w, height: b.height - 2)
     }
 
+    /// SF Symbols in white, built once each: building one takes about 0.4 ms, and the bar draws
+    /// several every frame.
+    private static var symbols: [String: NSImage] = [:]
+    private static func symbolImage(_ name: String, size: CGFloat) -> NSImage? {
+        let key = "\(name) \(size)"
+        if let img = symbols[key] { return img }
+        let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [.white]))
+        let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        symbols[key] = img
+        return img
+    }
+
     /// A small SF Symbol, white at the given opacity.
     static func symbol(_ c: CGContext, _ name: String, at p: CGPoint, size: CGFloat, alpha: CGFloat) {
-        let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: .semibold)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [NSColor(white: 1, alpha: alpha)]))
-        guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg) else { return }
-        img.draw(in: CGRect(origin: p, size: img.size), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        guard let img = symbolImage(name, size: size) else { return }
+        img.draw(in: CGRect(origin: p, size: img.size), from: .zero, operation: .sourceOver, fraction: alpha, respectFlipped: true, hints: nil)
     }
 
     static func key(_ c: CGContext, _ r: CGRect, symbol: String, pressed: Bool, size: CGFloat = 13) {
@@ -61,9 +111,7 @@ enum Feedback {
         }
         c.setFillColor(CGColor(gray: 1, alpha: pressed ? 0.38 : 0.2))
         rounded(c, r, 6); c.fillPath()
-        let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: .semibold)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [.white]))
-        if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg) {
+        if let img = symbolImage(symbol, size: size) {
             let s = img.size
             img.draw(in: CGRect(x: r.midX - s.width / 2, y: r.midY - s.height / 2, width: s.width, height: s.height),
                      from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)

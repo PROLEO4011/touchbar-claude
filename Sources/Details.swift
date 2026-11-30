@@ -32,6 +32,54 @@ struct SessionDetails {
     }
 }
 
+/// Reads session details off the main thread, so opening the info strip never stalls the bar
+/// (a long transcript takes a few hundred milliseconds to read the first time). The bar shows
+/// the latest result and asks for a fresh one once it's a second old.
+final class DetailLoader {
+    private let queue = DispatchQueue(label: "com.touchbarclaude.details", qos: .userInitiated)
+    private let reader = TranscriptReader()                  // only used on `queue`
+    private var results: [String: (at: Double, details: SessionDetails?, limits: Limits?)] = [:]
+    private var pending: Set<String> = []
+
+    /// The latest details for a session; `loading` until its first read is done.
+    func latest(for sid: String) -> (details: SessionDetails?, limits: Limits?, loading: Bool) {
+        let r = results[sid]
+        if r.map({ CACurrentMediaTime() - $0.at >= 1 }) ?? true { refresh(sid) }
+        return (r?.details, r?.limits, r == nil)
+    }
+
+    /// Keeps the sessions on screen read ahead, so their details are ready when you open them.
+    func prefetch(_ sids: [String]) {
+        for sid in sids { _ = latest(for: sid) }
+        let now = CACurrentMediaTime()
+        results = results.filter { now - $0.value.at < 120 }
+    }
+
+    private func refresh(_ sid: String) {
+        guard !pending.contains(sid) else { return }
+        pending.insert(sid)
+        let reader = reader
+        queue.async { [weak self] in
+            let d = Self.read(sid, with: reader)
+            let l = Limits.read(sessionId: sid)
+            DispatchQueue.main.async {
+                self?.results[sid] = (CACurrentMediaTime(), d, l)
+                self?.pending.remove(sid)
+            }
+        }
+    }
+
+    private static func read(_ sid: String, with reader: TranscriptReader) -> SessionDetails? {
+        let meta = StatusModel.dir.deletingLastPathComponent().appendingPathComponent("meta/\(sid)")
+        // Lines: transcript (or "remote"), folder, ... The folder can be empty, so keep empty lines.
+        guard let lines = try? String(contentsOf: meta, encoding: .utf8)
+                .split(separator: "\n", omittingEmptySubsequences: false).map(String.init),
+              let path = lines.first, !path.isEmpty else { return nil }
+        let cwd = lines.count > 1 ? lines[1] : ""
+        return path == "remote" ? RemoteServer.details(sid: sid, cwd: cwd) : reader.details(transcript: path, cwd: cwd)
+    }
+}
+
 /// Reads transcripts incrementally (only the bytes appended since the last read).
 final class TranscriptReader {
     private struct Cache {

@@ -6,34 +6,50 @@ struct DayStats {
     var prompts = 0, tools = 0, fails = 0, tasks = 0, sessions = 0
     var worked = 0.0, longest = 0.0
 
+    /// Running totals for today's file and how far into it they go: each look reads only the
+    /// lines added since (the file grows all day, and the info strip asks every couple of seconds).
+    private static var running = (file: "", offset: UInt64(0), stats: DayStats(), tail: Data())
     private static var cache: (at: Double, stats: DayStats)?
+    private static let day: DateFormatter = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f }()
 
     static func today() -> DayStats {
         let now = Date().timeIntervalSince1970
         if let c = cache, now - c.at < 2 { return c.stats }
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        let url = Fleet.root.appendingPathComponent("stats/\(f.string(from: Date())).tsv")
-        var s = DayStats()
-        let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-        for line in text.split(separator: "\n") {
-            let parts = line.split(separator: "\t", omittingEmptySubsequences: false)
-            guard parts.count >= 2 else { continue }
-            switch parts[1] {
-            case "prompt": s.prompts += 1
-            case "tool": s.tools += 1
-            case "fail": s.fails += 1; s.tools += 1
-            case "session": s.sessions += 1
-            case "done":
-                s.tasks += 1
-                let d = parts.count > 3 ? Double(parts[3]) ?? 0 : 0
-                s.worked += d
-                s.longest = max(s.longest, d)
-            default: break
+        let path = Fleet.root.appendingPathComponent("stats/\(day.string(from: Date())).tsv").path
+        var r = running
+        if r.file != path { r = (path, 0, DayStats(), Data()) }             // a new day
+        if let fh = FileHandle(forReadingAtPath: path) {
+            let size = (try? fh.seekToEnd()) ?? 0
+            if size < r.offset { r = (path, 0, DayStats(), Data()) }       // file was rewritten
+            if size > r.offset {
+                try? fh.seek(toOffset: r.offset)
+                var lines = (r.tail + fh.readDataToEndOfFile()).split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false)
+                r.offset = size
+                r.tail = Data(lines.removeLast())                          // a half-written last line waits
+                for line in lines where !line.isEmpty { r.stats.add(String(decoding: line, as: UTF8.self)) }
             }
+            try? fh.close()
         }
-        cache = (now, s)
-        return s
+        running = r
+        cache = (now, r.stats)
+        return r.stats
+    }
+
+    private mutating func add(_ line: String) {
+        let parts = line.split(separator: "\t", omittingEmptySubsequences: false)
+        guard parts.count >= 2 else { return }
+        switch parts[1] {
+        case "prompt": prompts += 1
+        case "tool": tools += 1
+        case "fail": fails += 1; tools += 1
+        case "session": sessions += 1
+        case "done":
+            tasks += 1
+            let d = parts.count > 3 ? Double(parts[3]) ?? 0 : 0
+            worked += d
+            longest = max(longest, d)
+        default: break
+        }
     }
 }
 

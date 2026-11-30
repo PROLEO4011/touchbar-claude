@@ -168,7 +168,8 @@ final class RemoteServer {
         let url = Self.dir.appendingPathComponent("events.log")
         let agent = (j["agent_id"] as? String).map { "agent_id=\($0.prefix(8))" } ?? "-"
         let type = (j["agent_type"] as? String).map { "agent_type=\($0)" } ?? "-"
-        let line = String(format: "%.2f", now) + " \(e) \(sid.prefix(8)) tool=\(j["tool_name"] as? String ?? "-") \(agent) \(type)\n"
+        let trigger = (j["trigger"] as? String).map { " trigger=\($0)" } ?? ""
+        let line = String(format: "%.2f", now) + " \(e) \(sid.prefix(8)) tool=\(j["tool_name"] as? String ?? "-") \(agent) \(type)\(trigger)\n"
         var lines = ((try? String(contentsOf: url, encoding: .utf8)) ?? "").split(separator: "\n").suffix(399).map(String.init)
         lines.append(line.trimmingCharacters(in: .newlines))
         try? (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)

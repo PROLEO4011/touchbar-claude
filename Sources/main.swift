@@ -51,6 +51,7 @@ final class StatusModel {
     static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar/sessions")
     static let doneHold: Double = 60         // wave the flag this long, then go back to idle
     static let staleWorking: Double = 20 * 60
+    static let staleCompacting: Double = 10 * 60   // a compaction that never said it finished
     static let toolLinger: Double = 1.2      // a tool that just finished keeps showing this long
 
     private(set) var mood: Mood = .idle
@@ -71,6 +72,7 @@ final class StatusModel {
         guard now - lastPoll >= 0.4 else { return }
         lastPoll = now
         sessions = fleet.refresh(Self.readSessions())
+        details.prefetch(shown.map(\.id))
         chimes.update(sessions, visible: fleet.visible)
         var m = computeMood()
         if let p = preview {
@@ -119,7 +121,7 @@ final class StatusModel {
     }
     var working: [Session] {
         let now = Date().timeIntervalSince1970
-        return shown.filter { ($0.state == "working" || $0.state == "compacting") && now - $0.updated < Self.staleWorking }
+        return shown.filter { mood(of: $0, now: now) == .working }
     }
     /// Any session that needs you counts, on screen or not.
     var waiting: [Session] { sessions.filter { $0.state == "waiting" } }
@@ -137,8 +139,7 @@ final class StatusModel {
 
     // MARK: Details (shown when you tap the mascot)
 
-    private let reader = TranscriptReader()
-    private var detailCache: (at: Double, details: SessionDetails?, limits: Limits?)?
+    private let details = DetailLoader()
 
     /// The session the bar is currently about: the one driving the mood, else the most recent.
     var focusSession: Session? {
@@ -153,22 +154,10 @@ final class StatusModel {
         return (group.isEmpty ? shown : group).max { $0.updated < $1.updated }
     }
 
-    func detailInfo() -> (SessionDetails?, Limits?) {
-        let now = CACurrentMediaTime()
-        if let c = detailCache, now - c.at < 1 { return (c.details, c.limits) }
-        var d: SessionDetails?
-        let sid = focusSession?.id
-        if let sid {
-            let meta = Self.dir.deletingLastPathComponent().appendingPathComponent("meta/\(sid)")
-            if let lines = try? String(contentsOf: meta, encoding: .utf8).split(separator: "\n").map(String.init),
-               let path = lines.first {
-                let cwd = lines.count > 1 ? lines[1] : ""
-                d = path == "remote" ? RemoteServer.details(sid: sid, cwd: cwd) : reader.details(transcript: path, cwd: cwd)
-            }
-        }
-        let l = Limits.read(sessionId: sid)
-        detailCache = (now, d, l)
-        return (d, l)
+    /// Details about the session the bar is about, read in the background (see DetailLoader).
+    func detailInfo() -> (details: SessionDetails?, limits: Limits?, loading: Bool) {
+        guard let sid = focusSession?.id else { return (nil, nil, false) }
+        return details.latest(for: sid)
     }
 
     // MARK: Jump to the session (tap)
@@ -282,7 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     var fullWidth: NSLayoutConstraint!
     private var askCount = 0
     var statusItem: NSStatusItem!
-    var timer: Timer?
+    private let clock = FrameClock()
     let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
 
     /// Bring the bar back on every status change, Ready included. Closing it with ✕ (or Hide)
@@ -355,6 +344,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             self.fullView.cycleDetails()
         }
         fullView.onDoubleTap = { [weak self] _ in self?.model.playNextTrick() }
+        fullView.onTouchDown = { [weak self] in self?.clock.setFast(true) }
+        trayView.onTouchDown = { [weak self] in self?.clock.setFast(true) }
         Fleet.syncApproveFlag()
         if RemoteServer.isConfigured { RemoteServer.shared.start() }   // sessions on your Windows PC
 
@@ -377,8 +368,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         model.tick()
         showBar()
 
-        timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.frame() }
-        RunLoop.main.add(timer!, forMode: .common)
+        clock.onFrame = { [weak self] in self?.frame() }
+        clock.start()
     }
 
     private func frame() {
@@ -396,6 +387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         trayView.tick()
         fullView.needsDisplay = true
         trayView.needsDisplay = true
+        clock.setFast(fullView.wantsFastFrames || trayView.wantsFastFrames)   // 60 fps while touched or gliding
     }
 
     @objc func showBar() { PrivateTouchBar.present(bar, trayId: trayId) }

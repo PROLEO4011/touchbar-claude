@@ -52,15 +52,29 @@ final class Fleet {
     private(set) var toolEnded: [String: (key: String, at: Double)] = [:]
     private var dead: Set<String> = []
     private var lastSlow = 0.0
-    private let reader = TranscriptReader()
+    private var slowRunning = false
+    private let slowQueue = DispatchQueue(label: "com.touchbarclaude.fleet", qos: .utility)
+    private let reader = TranscriptReader()               // only used by the slow refresh
     private let fm = FileManager.default
 
     /// Called from StatusModel.tick (every 0.4 s). Returns the sessions that are still alive.
     func refresh(_ sessions: [StatusModel.Session]) -> [StatusModel.Session] {
         let now = Date().timeIntervalSince1970
-        if now - lastSlow > 2 {
+        if now - lastSlow > 2, !slowRunning {
+            // The slow refresh reads files and the process table (about 10 ms): off the main
+            // thread, so it never costs the bar a frame mid-swipe. The very first one runs
+            // here, so the lanes match the app's split from the start.
+            let first = lastSlow == 0
             lastSlow = now
-            slowRefresh(sessions)
+            if first { apply(slowRefresh(sessions, order: order)) } else {
+                slowRunning = true
+                let order = order
+                slowQueue.async { [weak self] in
+                    guard let self else { return }
+                    let r = self.slowRefresh(sessions, order: order)
+                    DispatchQueue.main.async { self.apply(r); self.slowRunning = false }
+                }
+            }
         }
         readSubagents(now)
         readFails(now)
@@ -86,7 +100,18 @@ final class Fleet {
 
     // MARK: Liveness, labels, context (every 2 s)
 
-    private func slowRefresh(_ sessions: [StatusModel.Session]) {
+    private struct Slow {
+        var labels: [String: String], context: [String: Double], dead: Set<String>, remote: Set<String>
+        var layoutKnown: Bool, visible: Set<String>?, panes: [PaneSlot]
+    }
+
+    private func apply(_ r: Slow) {
+        labels = r.labels; context = r.context; dead = r.dead; remote = r.remote
+        layoutKnown = r.layoutKnown; visible = r.visible; panes = r.panes
+    }
+
+    /// Runs on `slowQueue` (except the first time): touches no state of its own, only files.
+    private func slowRefresh(_ sessions: [StatusModel.Session], order: [String]) -> Slow {
         var newLabels: [String: String] = [:], newContext: [String: Double] = [:]
         var newDead: Set<String> = []
         var newRemote: Set<String> = []
@@ -144,10 +169,9 @@ final class Fleet {
         for (name, ids) in counts where ids.count > 1 {
             for (i, id) in ids.enumerated() { newLabels[id] = "\(name) \(i + 1)" }
         }
-        labels = newLabels; context = newContext; dead = newDead; remote = newRemote
-        layoutKnown = refs != nil
-        visible = refs == nil ? nil : Set(slots.compactMap(\.sid))
-        panes = slots.count >= 2 ? slots : []
+        return Slow(labels: newLabels, context: newContext, dead: newDead, remote: newRemote,
+                    layoutKnown: refs != nil, visible: refs == nil ? nil : Set(slots.compactMap(\.sid)),
+                    panes: slots.count >= 2 ? slots : [])
     }
 
     /// True while `pid` is a running Claude Code process (guards against reused pids).
@@ -258,7 +282,8 @@ extension StatusModel {
     func mood(of s: Session, now: Double) -> Mood {
         switch s.state {
         case "waiting": return .waiting
-        case "working", "compacting": return now - s.updated < Self.staleWorking ? .working : .idle
+        case "working": return now - s.updated < Self.staleWorking ? .working : .idle
+        case "compacting": return now - s.updated < Self.staleCompacting ? .working : .idle
         case "done": return now - s.since < Self.doneHold ? .done : .idle
         default: return .idle
         }
@@ -331,6 +356,14 @@ extension StatusModel {
         decorate(&sc, for: preview == nil ? focusSession : nil, now: now)
         if preview != nil, let tweak = previewTweak { tweak(&sc) }
         return sc
+    }
+
+    /// The mascot beside the info strip: the session the info is about, in its own state. The
+    /// whole bar's mood can come from another session (one busy elsewhere would make an idle
+    /// session's mascot look like it's thinking).
+    func infoScene() -> Scene {
+        if preview == nil, let o = focusOverride, let l = lane(for: o, now: Date().timeIntervalSince1970) { return l.scene }
+        return scene()
     }
 
     /// One lane per pane of the app's split view, in the same order and with the app's titles.
