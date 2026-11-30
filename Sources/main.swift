@@ -73,6 +73,7 @@ final class StatusModel {
         lastPoll = now
         sessions = fleet.refresh(Self.readSessions())
         details.prefetch(shown.map(\.id))
+        attention.update(sessions, visible: fleet.visible, remote: !fleet.remote.isEmpty)
         chimes.update(sessions, visible: fleet.visible)
         var m = computeMood()
         if let p = preview {
@@ -139,7 +140,8 @@ final class StatusModel {
 
     // MARK: Details (shown when you tap the mascot)
 
-    private let details = DetailLoader()
+    let details = DetailLoader()
+    let attention = Attention()
 
     /// The session the bar is currently about: the one driving the mood, else the most recent.
     var focusSession: Session? {

@@ -23,6 +23,7 @@ struct Lane {
     let scene: Scene
     let title: String
     let subtitle: String
+    var look: Attention.Look = .none
 }
 
 /// Everything beyond the basic session state that the hooks leave in ~/.claude/claudebar:
@@ -354,6 +355,7 @@ extension StatusModel {
         var sc = baseScene()
         let now = Date().timeIntervalSince1970
         decorate(&sc, for: preview == nil ? focusSession : nil, now: now)
+        if preview == nil, let s = focusSession { apply(look(for: s, now: now), to: &sc, session: s, now: now, short: false) }
         if preview != nil, let tweak = previewTweak { tweak(&sc) }
         return sc
     }
@@ -409,8 +411,14 @@ extension StatusModel {
         }
         var sc = Scene(mood: m, t: max(0, now - s.since), title: "", subtitle: sub)
         decorate(&sc, for: s, now: now, short: true)
-        return Lane(sid: id, remote: fleet.remote.contains(id), scene: sc, title: fleet.label(id), subtitle: sc.subtitle)
+        let look = look(for: s, now: now)
+        apply(look, to: &sc, session: s, now: now, short: true)
+        return Lane(sid: id, remote: fleet.remote.contains(id), scene: sc, title: fleet.label(id), subtitle: sc.subtitle, look: look)
     }
 
     var hiddenLaneCount: Int { fleet.panes.isEmpty ? max(0, fleet.order.count - 3) : max(0, fleet.panes.count - 3) }
+}
+
+extension Array {
+    subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
 }

@@ -36,6 +36,10 @@ A little Claude guy on your MacBook Touch Bar that shows what Claude Code is doi
 - **Naps:** after 10 minutes with nothing happening it dozes off (`Zzz`).
 - **Finishes vary:** confetti and flag, fireworks, or a dance. Tasks over 5 minutes get the big one.
 - **Sounds:** a ping when a session needs you (again after 2 minutes), a chime when a task of 20 s or more finishes. Toggle in the menu.
+- **Not checked yet:** a session that finishes while you're in another app keeps an orange dot and "Not checked · 5m" until you look at it in the Claude app. The Control Strip mascot gets a dot too.
+- **Questions and next steps on the bar:** when a session asks you something, or ends its turn with a question and buttons, its lane glows with the question. Tap the lane: its info strip starts with the question, a key per answer (Claude's suggestion in orange) and Claude's summary. With Touchbar Claude Assist switched on (see below), tapping a key presses that same button in the Claude app; otherwise the app comes forward on that session. Questions say whether to pick one or several, and a long question glides along so all of it can be read.
+- **Hold to stop:** a working session's info strip starts with a *Hold to stop* key (needs Touchbar Claude Assist).
+- **Offline and quiet:** PC lanes say when Tailscale is off or the PC is offline instead of showing a stale state, and a session that's been "working" with no activity for 10 minutes says *Quiet 12m*.
 - **Info strip:** one swipeable page with the session (model, context, 5-hour and week limits, cost, project, branch, time) and today (prompts, time Claude worked, tasks done and the longest, tool calls, failures, sessions). It scrolls with momentum and bounces at the ends, and shows a scroll indicator and faded edges where there's more.
 
 - **Accessibility:** VoiceOver reads what the bar shows, and slides and fades switch off with Reduce Motion.
@@ -57,6 +61,14 @@ A small helper on the PC also reports each session's title and Remote Control id
 - **Your PC sessions never slow down.** Tool updates are sent in the background. The rest wait at most 2 s when the Mac can't be reached.
 - **Allow / Deny only waits when you're here.** A permission prompt waits for the Touch Bar only while you're using this Mac (any input in the last 2 minutes). Otherwise it passes straight through, so answering on your phone or the PC is never delayed.
 - **To undo:** use the menu's **Disconnect Windows PC**, and restore `settings.json.claudebar-backup` on the PC.
+
+## Answering from the bar (Touchbar Claude Assist)
+
+Pressing the Claude app's buttons from the bar is done by **Touchbar Claude Assist**, a small helper app built next to the main one. It uses macOS's accessibility features, the way a screen reader does, and only ever acts on the Claude app: it presses the answer you tapped, or Stop.
+
+- **Switch it on once:** System Settings → Privacy & Security → Accessibility → *Touchbar Claude Assist*. The menu bar icon says whether it's on, and opens that page if not.
+- **It's separate so the permission sticks:** macOS ties the permission to the exact build. `build.sh` only rebuilds the helper when its own code changes; if that happens, remove it from the Accessibility list with **−** and switch it on again when it asks.
+- **It starts at login** with `~/Library/LaunchAgents/com.touchbarclaude.assist.plist`.
 
 ## Install
 

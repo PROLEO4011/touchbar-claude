@@ -78,7 +78,7 @@ enum RemoteSetup {
         $in = [Console]::In.ReadToEnd() | ConvertFrom-Json
         $sid = [string]$in.session_id
         if (-not $sid) { exit 0 }
-        $info = [ordered]@{ session_id = $sid; title = ''; bridge_ids = @(); model = ''; context_tokens = 0; output_tokens = $null; cwd = [string]$in.cwd }
+        $info = [ordered]@{ session_id = $sid; title = ''; bridge_ids = @(); model = ''; context_tokens = 0; output_tokens = $null; pending = $null; cwd = [string]$in.cwd }
         $roots = @("$env:APPDATA\\Claude", "$env:LOCALAPPDATA\\Claude")
         if (Test-Path "$env:LOCALAPPDATA\\Claude-Data") { $roots += @(Get-ChildItem "$env:LOCALAPPDATA\\Claude-Data" -Directory | ForEach-Object { $_.FullName }) }
         foreach ($r in $roots) {
@@ -111,6 +111,27 @@ enum RemoteSetup {
             $info.model = [string]$o.message.model
             $info.context_tokens = [int]$u.input_tokens + [int]$u.cache_read_input_tokens + [int]$u.cache_creation_input_tokens
             break
+          }
+        }
+        # The next-step box the turn ended with (a summary, a question and buttons), unless you've
+        # written since: the Touch Bar shows it in the session's info.
+        if ($lines) {
+          for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+            $l = $lines[$i]
+            if ($l -match '"isSidechain":true') { continue }
+            if ($l -match '"type":"user"' -and $l -notmatch '"tool_result"' -and $l -notmatch '"isMeta":true') { break }
+            if ($l -match '"type":"assistant"' -and $l -match 'mcp__ccd_turn__wrap_up') {
+              try { $o = $l | ConvertFrom-Json } catch { break }
+              foreach ($b in @($o.message.content)) {
+                if ($b.type -ne 'tool_use' -or $b.name -ne 'mcp__ccd_turn__wrap_up' -or -not $b.input.ask) { continue }
+                $acts = $b.input.actions
+                if ($acts -is [string]) { try { $acts = $acts | ConvertFrom-Json } catch { $acts = @() } }
+                $labels = New-Object System.Collections.ArrayList
+                foreach ($a in @($acts)) { if ($a.label) { [void]$labels.Add([ordered]@{ label = [string]$a.label }) } }
+                $info.pending = [ordered]@{ id = [string]$b.id; recap = [string]$b.input.recap; ask = [string]$b.input.ask; actions = $labels }
+              }
+              break
+            }
           }
         }
         # Tokens Claude has written this session, summed over the transcript. Only what was added

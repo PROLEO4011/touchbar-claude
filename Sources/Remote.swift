@@ -85,6 +85,10 @@ final class RemoteServer {
 
     private func accept(_ c: NWConnection) {
         guard Self.allowed(c.endpoint) else { c.cancel(); return }
+        if case let .hostPort(host, _) = c.endpoint, case let .ipv4(a) = host, a.rawValue.first != 127 {
+            let ip = [UInt8](a.rawValue).map(String.init).joined(separator: ".")
+            if ip != Self.pcAddress { try? ip.write(to: Self.dir.appendingPathComponent("peer"), atomically: true, encoding: .utf8) }
+        }
         c.start(queue: queue)
         read(c, Data())
     }
@@ -158,7 +162,10 @@ final class RemoteServer {
         if (e == "tool" || e == "working"), let d = lastDone[sid], now - d < 2 { return }
         if e == "done" { lastDone[sid] = now }
         if e == "prompt" { lastDone[sid] = nil }
-        if ["tool", "fail", "prompt", "done", "end", "idle", "compact"].contains(e) { closeAsks(for: sid) }
+        if ["tool", "fail", "prompt", "done", "end", "idle", "compact"].contains(e) {
+            closeAsks(for: sid)
+            try? FileManager.default.removeItem(at: Self.questionFile(sid))   // answered, or the session moved on
+        }
         Self.runHook(e, j)
     }
 
@@ -223,6 +230,13 @@ final class RemoteServer {
     private func ask(_ body: Data, _ c: NWConnection) {
         guard let j = Self.json(body), let sid = Self.sid(j) else { respond(c, 204); return }
         Self.runHook("waiting", j)
+        // A question stays on the bar (in its info) until it's answered, even when the PC can't
+        // wait for the bar: it's only the hook that times out, not the question.
+        if j["tool_name"] as? String == "AskUserQuestion", let input = j["tool_input"] as? [String: Any],
+           let d = try? JSONSerialization.data(withJSONObject: ["id": j["tool_use_id"] as? String ?? "q", "input": input] as [String: Any]) {
+            try? FileManager.default.createDirectory(at: Self.questionFile(sid).deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? d.write(to: Self.questionFile(sid))
+        }
         // Only hold the PC's prompt for the bar if you're at this Mac; otherwise let it through at once
         // so answering on your phone or the PC is never delayed (the lane still says "Needs you").
         guard Fleet.approveEnabled, Self.secondsIdle() < 120 else { respond(c, 204); return }
@@ -372,15 +386,32 @@ final class RemoteServer {
 
     // MARK: What the remote status line told us
 
+    static func questionFile(_ sid: String) -> URL { dir.appendingPathComponent("question/\(sid).json") }
+
+    /// The PC's tailnet address, as last seen on an incoming connection.
+    static var pcAddress: String? {
+        (try? String(contentsOf: dir.appendingPathComponent("peer"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// A question or next-step box a PC session is waiting on: the question it asked (kept by
+    /// `ask`), else the box its helper reported at the end of the turn.
+    static func pending(sid: String, info: [String: Any]?) -> PendingPrompt? {
+        if let d = try? Data(contentsOf: questionFile(sid)), let o = json(d), let input = o["input"] as? [String: Any],
+           let q = PendingPrompt.question(id: o["id"] as? String ?? "q", input: input) { return q }
+        guard let box = info?["pending"] as? [String: Any] else { return nil }
+        return PendingPrompt.nextStep(id: box["id"] as? String ?? "box", input: box)
+    }
+
     /// Model, context and session time for a remote session, from its status-line data.
     static func details(sid: String, cwd: String) -> SessionDetails {
         var d = SessionDetails()
         d.project = Fleet.folderName(cwd)
         let url = Fleet.root.appendingPathComponent("status/\(sid).json")
+        let info = (try? Data(contentsOf: Fleet.root.appendingPathComponent("remote/info/\(sid).json"))).flatMap(json)
+        d.pending = pending(sid: sid, info: info)
         guard let data = try? Data(contentsOf: url), let o = json(data) else {
             // No status line from the PC: use what its helper read from the transcript.
-            let info = Fleet.root.appendingPathComponent("remote/info/\(sid).json")
-            if let data = try? Data(contentsOf: info), let o = json(data) {
+            if let o = info {
                 d.model = o["model"] as? String ?? ""
                 d.contextTokens = (o["context_tokens"] as? NSNumber)?.intValue ?? 0
                 d.outputTokens = (o["output_tokens"] as? NSNumber)?.intValue     // older helpers don't send it

@@ -161,6 +161,10 @@ enum LaneRenderer {
                 c.fill(CGRect(x: r.minX, y: r.minY + 5, width: 1, height: r.height - 10))
             }
             Renderer.draw(c, bounds: CGRect(x: r.minX + 2, y: r.minY, width: 44, height: r.height), scene: lane.scene, compact: true)
+            if lane.look == .unseen {                                // finished while you were away: a dot until you look
+                c.setFillColor(clayColor)
+                c.fillEllipse(in: CGRect(x: r.minX + 39, y: r.minY + 3, width: 7, height: 7))
+            }
             let key = Feedback.keyRect(rightEdge: r.maxX - 3, in: r, small: true)
             var textEnd = key.minX - 4
             if hidden > 0 && i == lanes.count - 1 {                  // "+2": more sessions than lanes
@@ -172,14 +176,16 @@ enum LaneRenderer {
                 textEnd = badge.minX - 4
             }
             var tx = r.minX + 48
+            var offline = false
+            if case .offline = lane.look { offline = true }
             if lane.remote {                                         // runs on your PC, relayed here
-                Feedback.symbol(c, "desktopcomputer", at: CGPoint(x: tx, y: r.minY + 3), size: 10, alpha: 0.7)
+                Feedback.symbol(c, offline ? "wifi.slash" : "desktopcomputer", at: CGPoint(x: tx, y: r.minY + 3), size: 10, alpha: 0.7)
                 tx += 15
             }
             let tw = textEnd - tx
             BarText.draw(lane.title, size: 12, weight: .semibold, at: NSPoint(x: tx, y: r.minY + 0.5), maxWidth: tw)
-            let subColor: NSColor = lane.scene.mood == .waiting ? NSColor(srgbRed: 1, green: 0.72, blue: 0.6, alpha: 1)
-                : NSColor(white: 1, alpha: 0.6)
+            let subColor: NSColor = lane.scene.mood == .waiting || lane.look == .unseen ? NSColor(srgbRed: 1, green: 0.72, blue: 0.6, alpha: 1)
+                : NSColor(white: 1, alpha: offline ? 0.45 : 0.6)
             BarText.draw(lane.subtitle, size: 10.5, color: subColor, at: NSPoint(x: r.minX + 48, y: r.minY + 15), maxWidth: textEnd - r.minX - 48)
             Feedback.key(c, key, symbol: "info.circle", pressed: infoPressed(i), size: 11)
             c.restoreGState()

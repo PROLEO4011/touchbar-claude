@@ -11,6 +11,7 @@ struct SessionDetails {
     var startedAt: Date?
     var project = ""
     var branch = ""
+    var pending: PendingPrompt?   // a question or next-step box waiting for your answer
 
     var modelName: String { Self.prettyModel(model) }
 
@@ -32,6 +33,40 @@ struct SessionDetails {
     }
 }
 
+/// Something a session is waiting for you to answer: a question Claude asked (AskUserQuestion),
+/// or the next-step box it ended its turn with (a summary, a question and buttons). It stays
+/// until you answer or send your next message.
+struct PendingPrompt: Equatable {
+    enum Kind: Equatable { case question, nextStep }
+    var kind: Kind
+    var id: String                // the tool call's id
+    var recap = ""                // next step: what Claude says it did
+    var header = ""               // question: its short tag
+    var question = ""
+    var options: [String] = []    // button labels, in order
+    var multi = false             // question: pick any number, then Done
+    var count = 1                 // question: how many questions it asks (the bar shows the first)
+
+    /// From AskUserQuestion's input.
+    static func question(id: String, input: [String: Any]) -> PendingPrompt? {
+        guard let qs = input["questions"] as? [[String: Any]], let q = qs.first, let text = q["question"] as? String else { return nil }
+        let opts = (q["options"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }
+        return PendingPrompt(kind: .question, id: id, header: q["header"] as? String ?? "", question: text,
+                             options: opts, multi: q["multiSelect"] as? Bool ?? false, count: qs.count)
+    }
+
+    /// From the next-step box's input (the app's wrap-up call); nil when it asks nothing.
+    static func nextStep(id: String, input: [String: Any]) -> PendingPrompt? {
+        guard let ask = input["ask"] as? String, !ask.isEmpty else { return nil }
+        var acts = input["actions"] as? [[String: Any]] ?? []
+        if acts.isEmpty, let s = input["actions"] as? String, let d = s.data(using: .utf8) {     // sometimes sent as text
+            acts = (try? JSONSerialization.jsonObject(with: d) as? [[String: Any]]) ?? []
+        }
+        let labels = acts.compactMap { $0["label"] as? String ?? ($0["action"] as? String).map { $0.capitalized } }
+        return PendingPrompt(kind: .nextStep, id: id, recap: input["recap"] as? String ?? "", question: ask, options: labels)
+    }
+}
+
 /// Reads session details off the main thread, so opening the info strip never stalls the bar
 /// (a long transcript takes a few hundred milliseconds to read the first time). The bar shows
 /// the latest result and asks for a fresh one once it's a second old.
@@ -47,6 +82,9 @@ final class DetailLoader {
         if r.map({ CACurrentMediaTime() - $0.at >= 1 }) ?? true { refresh(sid) }
         return (r?.details, r?.limits, r == nil)
     }
+
+    /// The last result for a session, without asking for a fresh one.
+    func cached(_ sid: String) -> SessionDetails? { results[sid]?.details }
 
     /// Keeps the sessions on screen read ahead, so their details are ready when you open them.
     func prefetch(_ sids: [String]) {
@@ -122,10 +160,23 @@ final class TranscriptReader {
         if (obj["isSidechain"] as? Bool) == true { return }   // subagent traffic: not the main context
         if type == "user", let msg = obj["message"] as? [String: Any] {
             // Count real prompts, not tool results (those are also "user" messages).
-            if msg["content"] is String { d.prompts += 1 }
-            else if let arr = msg["content"] as? [[String: Any]], arr.contains(where: { $0["type"] as? String == "text" }) { d.prompts += 1 }
+            let arr = msg["content"] as? [[String: Any]] ?? []
+            let isPrompt = msg["content"] is String || arr.contains(where: { $0["type"] as? String == "text" })
+            if isPrompt { d.prompts += 1 }
+            // Your next message answers whatever was open; a question's own answer comes back as its result.
+            if isPrompt && (obj["isMeta"] as? Bool) != true { d.pending = nil }
+            if let p = d.pending, p.kind == .question,
+               arr.contains(where: { $0["type"] as? String == "tool_result" && $0["tool_use_id"] as? String == p.id }) { d.pending = nil }
         }
         guard type == "assistant", let msg = obj["message"] as? [String: Any] else { return }
+        for block in msg["content"] as? [[String: Any]] ?? [] where block["type"] as? String == "tool_use" {
+            let id = block["id"] as? String ?? "", input = block["input"] as? [String: Any] ?? [:]
+            switch block["name"] as? String {
+            case "AskUserQuestion": d.pending = PendingPrompt.question(id: id, input: input)
+            case "mcp__ccd_turn__wrap_up": d.pending = PendingPrompt.nextStep(id: id, input: input)
+            default: break
+            }
+        }
         if let m = msg["model"] as? String, m.hasPrefix("claude") { d.model = m }
         if let e = obj["effort"] as? String { d.effort = e }
         if let u = msg["usage"] as? [String: Any] {

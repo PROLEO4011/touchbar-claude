@@ -8,8 +8,12 @@ import Cocoa
 /// scroll the strip, and press-and-hold only where it protects an important action (Allow).
 final class MascotView: NSView {
     enum Mode { case single, lanes, ask }
-    enum Target: Equatable { case allow, deny, option(Int), done, info, laneInfo(Int), lane(Int), main, scroll, tray }
-    private struct Press { var target: Target; var start: Double; var point: CGPoint; var consumed = false }
+    enum Target: Equatable { case allow, deny, option(Int), done, info, laneInfo(Int), lane(Int), main, scroll, key(Int), tray }
+    private struct Press {
+        var target: Target; var start: Double; var point: CGPoint; var consumed = false
+        /// The info strip scrolls under this finger (it can land on one of the prompt's keys and still drag).
+        var scrolls: Bool { if case .key = target { return true }; return target == .scroll }
+    }
 
     let model: StatusModel
     let compact: Bool
@@ -20,6 +24,7 @@ final class MascotView: NSView {
 
     static let holdTime = 0.45          // tray icon: hold for info
     static let allowHoldTime = 1.2      // hold to approve a permission prompt
+    static let stopHoldTime = 1.0       // hold to stop a working session
     static let infoIdleClose = 20.0     // the info strip closes itself after this long untouched
     /// One width for every mode, reaching the Control Strip so the ⓘ key sits with the system keys.
     static let fullWidth: CGFloat = 624
@@ -35,6 +40,10 @@ final class MascotView: NSView {
     private var scroller = Scroller()
     private var lastTick = 0.0
     private var touchedSinceOpen = false
+    /// An answer or Stop on its way to the Claude app (pressing takes Assist a moment): which key,
+    /// and since when. Further taps wait until it's done, so one tap is one press.
+    private var sending: (key: Int, at: Double)?
+    private var isSending: Bool { sending.map { now - $0.at < 6 } ?? false }
     // A question being answered on the bar: which one, answers so far, current multiple-choice picks.
     private var quiz: (askID: String, index: Int, answers: [String: String], picked: Set<Int>)?
 
@@ -84,7 +93,10 @@ final class MascotView: NSView {
 
     private func infoChips() -> [InfoChip] {
         let (d, l, loading) = model.detailInfo()
-        return InfoStrip.chips(d, l, DayStats.today(), loading: loading)
+        let focus = model.focusSession
+        let prompt = focus.flatMap { model.pending(for: $0) }
+        let busy = focus.map { $0.state == "working" || $0.state == "compacting" } ?? false
+        return InfoStrip.chips(d, l, DayStats.today(), loading: loading, prompt: prompt, canStop: busy && Assist.ready)
     }
 
     // MARK: Layout & hit testing
@@ -126,6 +138,8 @@ final class MascotView: NSView {
         }
         if showingDetails {
             if infoKey.insetBy(dx: -slop, dy: -slop).contains(p) { return .info }
+            if let k = InfoStrip.keyRects(infoChips(), area: infoArea, scrollX: scroller.x)
+                .first(where: { $0.rect.insetBy(dx: -2, dy: -3).contains(p) }) { return .key(k.index) }
             return p.x < 48 ? .main : .scroll
         }
         if mode == .lanes {
@@ -148,14 +162,14 @@ final class MascotView: NSView {
         drain = nil
         onTouchDown?()
         if showingDetails { detailsUntil = now + Self.infoIdleClose; touchedSinceOpen = true }
-        if tg == .scroll { scroller.begin(at: p.x, t: now) }
+        if press?.scrolls == true { scroller.begin(at: p.x, t: now) }
     }
 
     override func touchesMoved(with event: NSEvent) {
         guard var pr = press, let t = event.touches(matching: .moved, in: self).first else { return }
         pr.point = t.location(in: self)
         press = pr
-        if pr.target == .scroll {
+        if pr.scrolls {
             scroller.move(to: pr.point.x, t: now)
             needsDisplay = true                  // follow the finger now, not at the next frame tick
         }
@@ -175,6 +189,11 @@ final class MascotView: NSView {
         lastTick = t
         guard var pr = press, !pr.consumed else { return }
         let held = t - pr.start
+        if pr.target == .key(InfoChip.stopKey), held >= Self.stopHoldTime, scroller.moved < 8 {
+            press?.consumed = true
+            stopFocusSession()
+            return
+        }
         if pr.target == .allow, held >= Self.allowHoldTime, let ask = model.fleet.asks.first {
             model.fleet.answer(ask, allow: true)
             flash = ("Allowed", true, t)
@@ -189,7 +208,7 @@ final class MascotView: NSView {
     private func release(cancelled: Bool) {
         guard let pr = press else { return }
         press = nil
-        if pr.target == .scroll { scroller.end(t: now) }
+        if pr.scrolls { scroller.end(t: now) }
         guard !pr.consumed else { return }
         let held = now - pr.start
         if pr.target == .allow { drain = (.allow, min(1, max(held / Self.allowHoldTime, 0.18)), now) }
@@ -220,8 +239,16 @@ final class MascotView: NSView {
             if lanes.indices.contains(i) { model.focusOverride = lanes[i].sid; showDetails() }
         case .scroll:
             break
+        case .key(let i) where i == InfoChip.stopKey:
+            if scroller.moved < 8 { flash = ("Hold to stop", false, now) }   // a tap only says how
+        case .key(let i):
+            if scroller.moved < 8 { pressPromptKey(i) }       // a tap, not the start of a swipe
         case .tray:
             onTap?(pr.point)
+        case .lane(let i) where { if case .asks = model.lanes()[safe: i]?.look { return true }; return false }():
+            // A session asking you something: open its info, where the question and its buttons are.
+            model.focusOverride = model.lanes()[i].sid
+            showDetails()
         case .main, .lane:
             // Wait a moment for a second tap: double-tap plays the mascot's next trick.
             if let last = lastTap, last.target == pr.target, now - last.at < 0.32 {
@@ -235,6 +262,49 @@ final class MascotView: NSView {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: item)
             }
         }
+    }
+
+    /// One of the open prompt's keys in the info strip: Touchbar Claude Assist presses the same
+    /// button in the Claude app. Without it (or if it can't find the button), the Claude app comes
+    /// forward on that session so you can press it there.
+    private func pressPromptKey(_ i: Int) {
+        guard !isSending, let s = model.focusSession, let p = model.pending(for: s), p.options.indices.contains(i) else { return }
+        model.attention.markSeen(s.id)
+        guard Assist.ready else {
+            model.activateFocusApp(sid: s.id)
+            flash = ("Answer in the app", true, now)
+            return
+        }
+        sending = (i, now)
+        Assist.send(["op": "press", "label": p.options[i], "context": [p.question, model.fleet.label(s.id)]]) { [weak self] ok, _ in
+            guard let self else { return }
+            self.sending = nil
+            if ok {
+                self.model.attention.answered.insert(s.id + p.id)
+                self.flash = ("Sent", true, self.now)
+                self.closeInfo()
+            } else {
+                self.flash = ("Do it in the app", false, self.now)
+                self.model.activateFocusApp(sid: s.id)
+            }
+        }
+    }
+
+    /// "Hold to stop" held down long enough: Assist presses the session's Stop button.
+    private func stopFocusSession() {
+        guard !isSending, let s = model.focusSession else { return }
+        sending = (InfoChip.stopKey, now)
+        Assist.send(["op": "stop", "context": [model.fleet.label(s.id)]]) { [weak self] ok, _ in
+            guard let self else { return }
+            self.sending = nil
+            self.flash = ok ? ("Stopped", true, self.now) : ("Couldn't stop it", false, self.now)
+            if !ok { self.model.activateFocusApp(sid: s.id) }
+        }
+    }
+
+    private var stopHoldProgress: Double {
+        guard let pr = press, !pr.consumed, pr.target == .key(InfoChip.stopKey), scroller.moved < 8 else { return 0 }
+        return min(1, (now - pr.start) / Self.stopHoldTime)
     }
 
     /// The question currently on the bar for `ask` (nil if it isn't a question).
@@ -276,6 +346,10 @@ final class MascotView: NSView {
         guard let c = NSGraphicsContext.current?.cgContext else { return }
         if compact {
             Renderer.draw(c, bounds: bounds, scene: model.scene(), compact: true)
+            if model.wantsALook {                                 // something finished or asks you: a dot
+                c.setFillColor(CGColor(srgbRed: 0.85, green: 0.47, blue: 0.34, alpha: 1))
+                c.fillEllipse(in: CGRect(x: bounds.maxX - 9, y: bounds.minY + 2, width: 7, height: 7))
+            }
             if isPressed(.tray) { Feedback.highlight(c, bounds.insetBy(dx: 1, dy: 1)) }
             return
         }
@@ -343,7 +417,10 @@ final class MascotView: NSView {
         c.saveGState()
         c.translateBy(x: CGFloat(1 - slide) * 28, y: 0)
         c.setAlpha(CGFloat(slide))
-        InfoStrip.draw(c, area: area, chips: chips, scrollX: scroller.x, indicator: indicator)
+        var down: Int?
+        if let pr = press, !pr.consumed, case .key(let k) = pr.target, scroller.moved < 8 { down = k }
+        InfoStrip.draw(c, area: area, chips: chips, scrollX: scroller.x, indicator: indicator, pressedKey: down,
+                       stopHold: stopHoldProgress, sendingKey: isSending ? sending?.key : nil, t: now)
         c.restoreGState()
         Feedback.key(c, infoKey, symbol: "xmark", pressed: isPressed(.info))
     }

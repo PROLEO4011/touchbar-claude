@@ -7,17 +7,40 @@ struct InfoChip {
     let value: String
     var gauge: Double? = nil      // 0...1, drawn before the value
     var section = false           // a section heading ("TODAY") rather than a fact
+    var wide = false              // long text (a question, a summary): not capped, you scroll to read it
+    var key: Int? = nil           // a button: which of the open prompt's options it is
+    var primary = false           // the button Claude recommends (a next-step box's first)
+
+    static let stopKey = -1       // the "Hold to stop" key of a working session
 }
 
 enum InfoStrip {
     private static let labelFont = NSFont.systemFont(ofSize: 9, weight: .semibold)
     private static let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+    private static let keyFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
     private static let gaugeW: CGFloat = 30
     private static let pad: CGFloat = 18           // space between chips (a divider sits in it)
     private static let clay = CGColor(srgbRed: 0.85, green: 0.47, blue: 0.34, alpha: 1)
 
-    static func chips(_ d: SessionDetails?, _ l: Limits?, _ s: DayStats, loading: Bool = false) -> [InfoChip] {
+    static func chips(_ d: SessionDetails?, _ l: Limits?, _ s: DayStats, loading: Bool = false,
+                      prompt: PendingPrompt? = nil, canStop: Bool = false) -> [InfoChip] {
         var out: [InfoChip] = []
+        if canStop { out.append(InfoChip(label: "", value: "Hold to stop", key: InfoChip.stopKey)) }
+        // An open question or next-step box comes first: its question, a key per option, then
+        // Claude's summary to scroll through.
+        if let p = prompt {
+            var tag = "CLAUDE ASKS"
+            if p.kind == .question {
+                tag = (p.header.isEmpty ? "QUESTION" : p.header.uppercased()) + (p.multi ? " · PICK ANY" : " · PICK ONE")
+                if p.count > 1 { tag += " · 1/\(p.count)" }
+            }
+            out.append(InfoChip(label: tag, value: p.question, wide: true))
+            for (i, o) in p.options.enumerated() {
+                out.append(InfoChip(label: "", value: o, key: i, primary: i == 0 && p.kind == .nextStep))
+            }
+            if !p.recap.isEmpty { out.append(InfoChip(label: "SUMMARY", value: p.recap, wide: true)) }
+            out.append(InfoChip(label: "", value: "SESSION", section: true))
+        }
         if let d {
             out.append(InfoChip(label: d.effort.isEmpty ? "MODEL" : "MODEL · \(d.effort.uppercased())", value: d.modelName))
             let ctx = Double(d.contextTokens) / Double(d.contextLimit)
@@ -61,25 +84,66 @@ enum InfoStrip {
     static func layout(_ chips: [InfoChip]) -> (frames: [(InfoChip, CGFloat, CGFloat)], total: CGFloat) {
         var x: CGFloat = 0
         var out: [(InfoChip, CGFloat, CGFloat)] = []
-        for ch in chips {
-            let vw = width(ch.value, ch.section ? labelFont : valueFont) + (ch.gauge != nil ? gaugeW + 7 : 0)
-            let w = min(170, max(width(ch.label, labelFont), vw)) + (ch.section ? 14 : 0)
+        for (i, ch) in chips.enumerated() {
+            let w: CGFloat
+            if ch.key != nil {
+                w = min(200, max(ch.key == InfoChip.stopKey ? 112 : 84, width(ch.value, keyFont) + 24))   // room for "Sending…"
+            } else {
+                let vw = width(ch.value, ch.section ? labelFont : valueFont) + (ch.gauge != nil ? gaugeW + 7 : 0)
+                w = min(ch.wide ? 2400 : 170, max(width(ch.label, labelFont), vw)) + (ch.section ? 14 : 0)
+            }
             out.append((ch, x, w))
-            x += w + pad
+            let nextIsKey = i + 1 < chips.count && chips[i + 1].key != nil
+            x += w + (ch.key != nil && nextIsKey ? 6 : pad)          // keys sit together like a button row
         }
         return (out, max(0, x - pad))
     }
 
-    static func draw(_ c: CGContext, area: CGRect, chips: [InfoChip], scrollX: CGFloat, indicator: Double) {
+    /// The prompt's keys where they are on the bar right now (for taps).
+    static func keyRects(_ chips: [InfoChip], area: CGRect, scrollX: CGFloat) -> [(index: Int, rect: CGRect)] {
+        layout(chips).frames.compactMap { ch, cx, w in
+            guard let k = ch.key else { return nil }
+            let r = CGRect(x: area.minX + cx - scrollX, y: area.minY + 1, width: w, height: area.height - 2)
+            return r.intersects(area) ? (k, r) : nil
+        }
+    }
+
+    static func draw(_ c: CGContext, area: CGRect, chips: [InfoChip], scrollX: CGFloat, indicator: Double,
+                     pressedKey: Int? = nil, stopHold: Double = 0, sendingKey: Int? = nil, t: Double = 0) {
         let (frames, total) = layout(chips)
         c.saveGState()
         c.clip(to: area)
         let todayLabel = NSColor(srgbRed: 1, green: 0.7, blue: 0.58, alpha: 0.7)   // the TODAY group keeps its tint off-screen
         var inToday = false
         for (i, (ch, cx, w)) in frames.enumerated() {
-            if ch.section { inToday = true }
+            if ch.section { inToday = ch.value == "TODAY" }
             let x = area.minX + cx - scrollX
             guard x + w > area.minX - 4, x < area.maxX + 4 else { continue }
+            if let k = ch.key {
+                let r = CGRect(x: x, y: area.minY + 1, width: w, height: area.height - 2)
+                let down = pressedKey == k
+                c.saveGState()
+                if let sk = sendingKey, sk != k { c.setAlpha(0.4) }          // the other answers wait
+                if down { c.translateBy(x: r.midX, y: r.midY); c.scaleBy(x: 0.94, y: 0.94); c.translateBy(x: -r.midX, y: -r.midY) }
+                c.setFillColor(ch.primary ? clay.copy(alpha: down ? 0.75 : 0.55)! : CGColor(gray: 1, alpha: down ? 0.38 : 0.2))
+                let shape = CGPath(roundedRect: r, cornerWidth: 6, cornerHeight: 6, transform: nil)
+                c.addPath(shape); c.fillPath()
+                var label = ch.value
+                if sendingKey == k {                                 // on its way to the Claude app
+                    c.setFillColor(clay.copy(alpha: CGFloat(0.55 + 0.25 * sin(t * 2 * .pi / 0.9)))!)
+                    c.addPath(shape); c.fillPath()
+                    label = k == InfoChip.stopKey ? "Stopping…" : "Sending…"
+                } else if k == InfoChip.stopKey, stopHold > 0 {    // fills while held, like Allow
+                    c.saveGState(); c.addPath(shape); c.clip()
+                    c.setFillColor(clay); c.fill(CGRect(x: r.minX, y: r.minY, width: r.width * CGFloat(stopHold), height: r.height))
+                    c.restoreGState()
+                    label = stopHold >= 0.98 ? "Stopping" : "Keep holding…"
+                }
+                let tw = min(width(label, keyFont), r.width - 12)
+                text(label, keyFont, .white, at: NSPoint(x: r.midX - tw / 2, y: r.midY - 8), maxWidth: r.width - 12)
+                c.restoreGState()
+                continue
+            }
             if ch.section {
                 let pill = CGRect(x: x, y: area.midY - 8, width: w, height: 16)
                 c.setFillColor(clay.copy(alpha: 0.22)!)
@@ -96,7 +160,7 @@ enum InfoStrip {
                 text(ch.value, valueFont, .white, at: NSPoint(x: vx, y: area.minY + 13), maxWidth: x + w - vx)
             }
             let next = i + 1 < frames.count ? frames[i + 1].0 : nil
-            if next != nil && !ch.section && !(next?.section ?? false) {
+            if next != nil && !ch.section && !(next?.section ?? false) && next?.key == nil {
                 c.setFillColor(CGColor(gray: 1, alpha: 0.13))
                 c.fill(CGRect(x: x + w + pad / 2, y: area.minY + 6, width: 1, height: area.height - 12))
             }

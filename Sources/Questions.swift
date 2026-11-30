@@ -39,7 +39,8 @@ enum QuestionPanel {
         let l = layout(b, q)
         let tx = b.minX + 50, tw = l.textEnd - tx
         var top = q.header.isEmpty ? "QUESTION" : q.header.uppercased()
-        if count > 1 { top += "  \(index + 1)/\(count)" }
+        top += q.multi ? " · PICK ANY" : " · PICK ONE"                      // say how to answer (Done ends a pick-any)
+        if count > 1 { top += " · \(index + 1)/\(count)" }
         BarText.draw(top, size: 9, weight: .semibold, color: NSColor(srgbRed: 1, green: 0.7, blue: 0.58, alpha: 0.85),
                      at: NSPoint(x: tx, y: b.minY + 1.5), maxWidth: tw)
         if !label.isEmpty {
@@ -47,21 +48,38 @@ enum QuestionPanel {
             BarText.draw(label, size: 9, color: NSColor(white: 1, alpha: 0.4), at: NSPoint(x: tx + w + 8, y: b.minY + 1.5), maxWidth: tw - w - 8)
         }
         let line = l.options.isEmpty && l.done == nil ? "\(q.question)  · answer in the Claude app" : q.question
-        BarText.draw(line, size: 11.5, weight: .medium, at: NSPoint(x: tx, y: b.minY + 13), maxWidth: tw)
+        // Too long to fit: it glides along so all of it can be read (pausing at each end).
+        let full = BarText.width(line, size: 11.5, weight: .medium)
+        let over = full - tw
+        if over > 2 {
+            let travel = Double(over) / 30, hold = 1.6
+            let phase = t.truncatingRemainder(dividingBy: 2 * (travel + hold))
+            let k = phase < hold ? 0 : phase < hold + travel ? (phase - hold) / travel
+                : phase < 2 * hold + travel ? 1 : 1 - (phase - 2 * hold - travel) / travel
+            c.saveGState()
+            c.clip(to: CGRect(x: tx, y: b.minY, width: tw, height: b.height))
+            BarText.draw(line, size: 11.5, weight: .medium, at: NSPoint(x: tx - over * CGFloat(k), y: b.minY + 13))
+            c.restoreGState()
+        } else {
+            BarText.draw(line, size: 11.5, weight: .medium, at: NSPoint(x: tx, y: b.minY + 13), maxWidth: tw)
+        }
         for (i, r) in l.options.enumerated() {
-            key(c, r, q.options[i], pressed: pressed(i), selected: selected.contains(i))
+            key(c, r, q.options[i], pressed: pressed(i), selected: selected.contains(i), check: q.multi)
         }
         if let d = l.done { key(c, d, "Done", pressed: donePressed, selected: false, accent: !selected.isEmpty) }
     }
 
-    private static func key(_ c: CGContext, _ r: CGRect, _ text: String, pressed: Bool, selected: Bool, accent: Bool = false) {
+    private static func key(_ c: CGContext, _ r: CGRect, _ text: String, pressed: Bool, selected: Bool, accent: Bool = false, check: Bool = false) {
         c.saveGState()
         if pressed { c.translateBy(x: r.midX, y: r.midY); c.scaleBy(x: 0.94, y: 0.94); c.translateBy(x: -r.midX, y: -r.midY) }
         c.setFillColor(selected ? clay : CGColor(gray: 1, alpha: pressed ? 0.38 : 0.2))
         c.addPath(CGPath(roundedRect: r, cornerWidth: 6, cornerHeight: 6, transform: nil)); c.fillPath()
         let color: NSColor = accent ? NSColor(srgbRed: 1, green: 0.66, blue: 0.52, alpha: 1) : .white
-        let w = min(width(text), r.width - 12)
-        BarText.draw(text, size: 12, weight: .semibold, color: color, at: NSPoint(x: r.midX - w / 2, y: r.midY - 8), maxWidth: r.width - 12)
+        let box: CGFloat = check ? 14 : 0                     // pick-any options: a checkbox shows it toggles
+        let w = min(width(text), r.width - 12 - box)
+        let x0 = r.midX - (w + box) / 2
+        if check { Feedback.symbol(c, selected ? "checkmark.circle.fill" : "circle", at: CGPoint(x: x0, y: r.midY - 6), size: 10, alpha: 0.9) }
+        BarText.draw(text, size: 12, weight: .semibold, color: color, at: NSPoint(x: x0 + box, y: r.midY - 8), maxWidth: r.width - 12 - box)
         c.restoreGState()
     }
 

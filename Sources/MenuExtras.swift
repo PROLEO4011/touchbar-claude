@@ -43,6 +43,7 @@ extension StatusModel {
 private let sessionsTag = 9101
 private let pcStatusTag = 9102
 private let pcDisconnectTag = 9103
+private let assistTag = 9104
 
 extension AppDelegate {
     func addExtraToggles(to menu: NSMenu) {
@@ -52,6 +53,9 @@ extension AppDelegate {
         let approve = menu.addItem(withTitle: "Allow / Deny on Touch Bar", action: #selector(toggleApprove(_:)), keyEquivalent: "")
         approve.target = self
         approve.state = Fleet.approveEnabled ? .on : .off
+        let assist = menu.addItem(withTitle: "", action: #selector(openAssistSettings(_:)), keyEquivalent: "")
+        assist.target = self
+        assist.tag = assistTag
         menu.addItem(.separator())
         let sessions = menu.addItem(withTitle: "", action: nil, keyEquivalent: "")
         sessions.tag = sessionsTag
@@ -69,7 +73,15 @@ extension AppDelegate {
     }
 
     /// Called as the menu opens: how many sessions the bar can see, and how to add more.
+    @objc func openAssistSettings(_ sender: Any?) { Assist.openSettings() }
+
     func refreshExtraItems(_ menu: NSMenu) {
+        if let a = menu.item(withTag: assistTag) {      // pressing the Claude app's buttons from the bar
+            a.title = Assist.ready ? "Answer and Stop from the bar: on"
+                : Assist.running ? "Answer and Stop from the bar: switch on Touchbar Claude Assist in Accessibility…"
+                : "Answer and Stop from the bar: Touchbar Claude Assist isn't running"
+            a.isEnabled = !Assist.ready
+        }
         let n = model.fleet.order.count, panes = model.fleet.panes.count
         menu.item(withTag: sessionsTag)?.title = panes >= 2
             ? "Mirroring your \(panes)-pane split view (\(n) session\(n == 1 ? "" : "s") running)"
