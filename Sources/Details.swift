@@ -6,7 +6,7 @@ struct SessionDetails {
     var windowSize = 0        // known context window (remote status line), else inferred
     var effort = ""           // e.g. "medium"
     var contextTokens = 0     // tokens in the context window on the latest request
-    var outputTokens = 0      // total tokens Claude has written this session
+    var outputTokens: Int?    // total tokens Claude has written this session (nil: not known)
     var prompts = 0           // messages you sent
     var startedAt: Date?
     var project = ""
@@ -34,7 +34,10 @@ struct SessionDetails {
 
 /// Reads transcripts incrementally (only the bytes appended since the last read).
 final class TranscriptReader {
-    private struct Cache { var offset: UInt64; var details: SessionDetails; var tail: Data }
+    private struct Cache {
+        var offset: UInt64; var details: SessionDetails; var tail: Data
+        var lastMessage = "", lastOutput = 0   // a reply is split over several lines, each with its usage
+    }
     private var cache: [String: Cache] = [:]
     private let iso: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -54,14 +57,16 @@ final class TranscriptReader {
             c.offset = size
             var lines = chunk.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false)
             c.tail = Data(lines.removeLast())   // keep any half-written last line for next time
-            for line in lines where !line.isEmpty { apply(Data(line), to: &c.details) }
+            for line in lines where !line.isEmpty { apply(Data(line), to: &c) }
         }
         if !cwd.isEmpty { c.details.project = (cwd as NSString).lastPathComponent }
         cache[path] = c
         return c.details
     }
 
-    private func apply(_ line: Data, to d: inout SessionDetails) {
+    private func apply(_ line: Data, to c: inout Cache) {
+        var d = c.details
+        defer { c.details = d }
         guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
         let type = obj["type"] as? String
         if d.startedAt == nil, let ts = obj["timestamp"] as? String { d.startedAt = iso.date(from: ts) }
@@ -79,7 +84,16 @@ final class TranscriptReader {
             let n = { (k: String) in (u[k] as? Int) ?? 0 }
             let ctx = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens")
             if ctx > 0 { d.contextTokens = ctx }
-            d.outputTokens += n("output_tokens")
+            // Claude Code writes one line per part of a reply (text, each tool call), and every
+            // line repeats the reply's usage: count each reply once, by its message id.
+            let out = n("output_tokens"), id = msg["id"] as? String ?? ""
+            if !id.isEmpty && id == c.lastMessage {
+                d.outputTokens = (d.outputTokens ?? 0) + max(0, out - c.lastOutput)
+                c.lastOutput = max(out, c.lastOutput)
+            } else {
+                d.outputTokens = (d.outputTokens ?? 0) + out
+                c.lastMessage = id; c.lastOutput = out
+            }
         }
     }
 }

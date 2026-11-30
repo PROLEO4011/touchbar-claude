@@ -382,7 +382,7 @@ final class RemoteServer {
             if let data = try? Data(contentsOf: info), let o = json(data) {
                 d.model = o["model"] as? String ?? ""
                 d.contextTokens = (o["context_tokens"] as? NSNumber)?.intValue ?? 0
-                d.outputTokens = (o["output_tokens"] as? NSNumber)?.intValue ?? 0
+                d.outputTokens = (o["output_tokens"] as? NSNumber)?.intValue     // older helpers don't send it
             }
             return d
         }
@@ -396,7 +396,7 @@ final class RemoteServer {
             } else if let pct = (cw["used_percentage"] as? NSNumber)?.doubleValue, d.windowSize > 0 {
                 d.contextTokens = Int(pct / 100 * Double(d.windowSize))
             }
-            d.outputTokens = (cw["total_output_tokens"] as? NSNumber)?.intValue ?? 0
+            d.outputTokens = (cw["total_output_tokens"] as? NSNumber)?.intValue
         }
         if let cost = o["cost"] as? [String: Any], let ms = (cost["total_duration_ms"] as? NSNumber)?.doubleValue {
             d.startedAt = Date(timeIntervalSinceNow: -ms / 1000)

@@ -78,7 +78,7 @@ enum RemoteSetup {
         $in = [Console]::In.ReadToEnd() | ConvertFrom-Json
         $sid = [string]$in.session_id
         if (-not $sid) { exit 0 }
-        $info = [ordered]@{ session_id = $sid; title = ''; bridge_ids = @(); model = ''; context_tokens = 0; cwd = [string]$in.cwd }
+        $info = [ordered]@{ session_id = $sid; title = ''; bridge_ids = @(); model = ''; context_tokens = 0; output_tokens = $null; cwd = [string]$in.cwd }
         $roots = @("$env:APPDATA\\Claude", "$env:LOCALAPPDATA\\Claude")
         if (Test-Path "$env:LOCALAPPDATA\\Claude-Data") { $roots += @(Get-ChildItem "$env:LOCALAPPDATA\\Claude-Data" -Directory | ForEach-Object { $_.FullName }) }
         foreach ($r in $roots) {
@@ -112,6 +112,45 @@ enum RemoteSetup {
             $info.context_tokens = [int]$u.input_tokens + [int]$u.cache_read_input_tokens + [int]$u.cache_creation_input_tokens
             break
           }
+        }
+        # Tokens Claude has written this session, summed over the transcript. Only what was added
+        # since last time is read (the running total is kept in state/<session>.txt). A reply is
+        # split over several lines that each repeat its usage, so each reply (message id) counts once.
+        if ($t -and (Test-Path $t)) {
+          $stDir = Join-Path $PSScriptRoot 'state'
+          New-Item -ItemType Directory -Force -Path $stDir | Out-Null
+          $sf = Join-Path $stDir (($sid -replace '[^A-Za-z0-9_-]', '') + '.txt')
+          $off = [long]0; $last = ''; $lastOut = 0; $total = [long]0
+          if (Test-Path $sf) {
+            $p = ([IO.File]::ReadAllText($sf)).Trim() -split ' '
+            if ($p.Count -ge 4) { $off = [long]$p[0]; $last = $p[1]; $lastOut = [int]$p[2]; $total = [long]$p[3] }
+            if ($last -eq '-') { $last = '' }
+          }
+          $fs = [IO.File]::Open($t, 'Open', 'Read', 'ReadWrite')
+          if ($fs.Length -lt $off) { $off = [long]0; $last = ''; $lastOut = 0; $total = [long]0 }   # transcript was rewritten
+          $len = [int][Math]::Min($fs.Length - $off, 32MB)                                         # a long one catches up over a few runs
+          $buf = New-Object byte[] $len
+          [void]$fs.Seek($off, 'Begin')
+          $got = 0
+          while ($got -lt $len) { $r = $fs.Read($buf, $got, $len - $got); if ($r -le 0) { break }; $got += $r }
+          $fs.Close()
+          $cut = if ($got -gt 0) { [Array]::LastIndexOf($buf, [byte]10, $got - 1) } else { -1 }  # whole lines only
+          if ($cut -ge 0) {
+            foreach ($l in ([Text.Encoding]::UTF8.GetString($buf, 0, $cut + 1) -split "`n")) {
+              if ($l -notmatch '"type":"assistant"' -or $l -match '"isSidechain":true') { continue }
+              if ($l -notmatch '"output_tokens":([0-9]+)') { continue }
+              $out = [int]$Matches[1]
+              $id = ''
+              if ($l -match '"id":"(msg_[^"]+)"') { $id = $Matches[1] }
+              if ($id -and $id -eq $last) {
+                if ($out -gt $lastOut) { $total += $out - $lastOut; $lastOut = $out }
+              } else { $total += $out; $last = $id; $lastOut = $out }
+            }
+            $off += $cut + 1
+          } elseif ($got -ge 32MB) { $off += $got }                                                   # one line bigger than a read (an image): skip past it
+          $info.output_tokens = $total
+          $keep = if ($last) { $last } else { '-' }
+          [IO.File]::WriteAllText($sf, "$off $keep $lastOut $total")
         }
         $body = [Text.Encoding]::UTF8.GetBytes(($info | ConvertTo-Json -Compress -Depth 5))
         try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 -Method Post -Uri "$Mac/m" -Headers @{ 'X-TBC-Key' = $Key } -ContentType 'application/json' -Body $body | Out-Null } catch { }

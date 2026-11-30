@@ -29,7 +29,7 @@ enum InfoStrip {
                 if let w = l.week { out.append(InfoChip(label: "WEEK LIMIT", value: "\(Int(w.rounded()))%", gauge: w / 100)) }
             }
             if let cost = l?.cost { out.append(InfoChip(label: "COST", value: String(format: "$%.2f", cost))) }
-            out.append(InfoChip(label: "WRITTEN", value: "\(compactTokens(d.outputTokens)) tokens"))
+            if let w = d.outputTokens { out.append(InfoChip(label: "WRITTEN", value: "\(compactTokens(w)) tokens")) }
             if !d.project.isEmpty { out.append(InfoChip(label: "PROJECT", value: d.project)) }
             if !d.branch.isEmpty { out.append(InfoChip(label: "BRANCH", value: d.branch)) }
             if let st = d.startedAt { out.append(InfoChip(label: "SESSION", value: span(Date().timeIntervalSince(st)))) }
