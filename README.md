@@ -69,6 +69,7 @@ Pressing the Claude app's buttons from the bar is done by **Touchbar Claude Assi
 - **Switch it on once:** System Settings → Privacy & Security → Accessibility → *Touchbar Claude Assist*. The menu bar icon says whether it's on, and opens that page if not.
 - **It's separate so the permission sticks:** macOS ties the permission to the exact build. `build.sh` only rebuilds the helper when its own code changes; if that happens, remove it from the Accessibility list with **−** and switch it on again when it asks.
 - **It starts at login** with `~/Library/LaunchAgents/com.touchbarclaude.assist.plist`.
+- **PC sessions' next steps skip the Claude app.** When a PC session's turn ends with a question and buttons (or the session restarts with one still open), a small hook on the PC waits in the background (Claude Code's `asyncRewake`) for your answer from the bar, then wakes the session with it. Nothing on this Mac moves. It only passes on one of that box's own button labels, so nothing else can reach the session as your reply. The setup adds a short note to the PC's `%USERPROFILE%\.claude\CLAUDE.md` saying these "Touch Bar answer:" messages are your replies. The hook quits as soon as you answer in the app or on your phone. Without it (an older PC setup), the bar brings the Claude app forward for a moment, presses the answer and Send, then switches back.
 
 ## Install
 

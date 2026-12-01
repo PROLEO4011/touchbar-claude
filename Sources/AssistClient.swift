@@ -39,14 +39,22 @@ enum Assist {
                 if let d = try? Data(contentsOf: resURL), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
                     try? fm.removeItem(at: resURL)
                     let ok = o["ok"] as? Bool ?? false, why = o["why"] as? String ?? ""
+                    if !ok { note(req, why) }
                     DispatchQueue.main.async { done(ok, why) }
                     return
                 }
                 Thread.sleep(forTimeInterval: 0.05)
             }
             try? fm.removeItem(at: reqURL)
+            note(req, "Touchbar Claude Assist didn't answer")
             DispatchQueue.main.async { done(false, "Touchbar Claude Assist didn't answer") }
         }
+    }
+
+    /// The last request that didn't work, and why (assist/last-failure.txt), for diagnosis.
+    private static func note(_ req: [String: Any], _ why: String) {
+        let line = "\(Date()) \(req["op"] as? String ?? "?") \"\(req["label"] as? String ?? "")\": \(why)\n"
+        try? line.write(to: dir.appendingPathComponent("last-failure.txt"), atomically: true, encoding: .utf8)
     }
 
     /// Opens the Accessibility page of System Settings, where Touchbar Claude Assist is switched on.

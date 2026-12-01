@@ -37,7 +37,7 @@ enum RemoteSetup {
           $list = New-Object System.Collections.ArrayList
           if ($s.hooks.PSObject.Properties.Name -contains $ev) {
             foreach ($old in @($s.hooks.$ev)) {
-              if (-not ((ConvertTo-Json $old -Depth 20 -Compress) -match 'X-TBC-Key|claudebar-pc')) { [void]$list.Add($old) }
+              if (-not ((ConvertTo-Json $old -Depth 20 -Compress) -match 'X-TBC-Key|claudebar-pc|claudebar-wait')) { [void]$list.Add($old) }
             }
             [void]$list.Add($g)
             $s.hooks.$ev = $list
@@ -176,12 +176,81 @@ enum RemoteSetup {
         $body = [Text.Encoding]::UTF8.GetBytes(($info | ConvertTo-Json -Compress -Depth 5))
         try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 -Method Post -Uri "$Mac/m" -Headers @{ 'X-TBC-Key' = $Key } -ContentType 'application/json' -Body $body | Out-Null } catch { }
         '@
-        [IO.File]::WriteAllText($helper, ($helperCode -replace '(?m)^        ', ''), (New-Object System.Text.UTF8Encoding $false))
 
-        function Add-HelperHook($ev) {
+        # Waiter: answers you tap on the Touch Bar for a next-step box go straight to the session.
+        $waiterCode = @'
+        param([string]$Mac, [string]$Key)
+        # Touchbar Claude: when a turn ends with a next-step box (a question and buttons), or a session
+        # restarts with one still open, waits in the background for the answer you tap on the Touch
+        # Bar and hands it to the session: exit code 2 wakes it with what this prints. Quits at once
+        # when there's no box, and as soon as the Mac says the session moved on without it (you
+        # answered here or on your phone).
+        $ErrorActionPreference = 'SilentlyContinue'
+        $ProgressPreference = 'SilentlyContinue'
+        [Console]::InputEncoding = [Text.Encoding]::UTF8
+        $in = [Console]::In.ReadToEnd() | ConvertFrom-Json
+        $sid = ([string]$in.session_id) -replace '[^A-Za-z0-9_-]', ''
+        $t = [string]$in.transcript_path
+        if (-not $sid -or -not $t -or -not (Test-Path $t)) { exit 0 }
+        $fs = [IO.File]::Open($t, 'Open', 'Read', 'ReadWrite')
+        $n = [Math]::Min($fs.Length, 400KB)
+        [void]$fs.Seek(-$n, 'End')
+        $buf = New-Object byte[] $n
+        [void]$fs.Read($buf, 0, $n)
+        $fs.Close()
+        $lines = [Text.Encoding]::UTF8.GetString($buf) -split "`n"
+        # The box's buttons: the only answers this passes on, so nothing else can speak for you.
+        $labels = @()
+        for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+          $l = $lines[$i]
+          if ($l -match '"isSidechain":true') { continue }
+          if ($l -match '"type":"user"' -and $l -notmatch '"tool_result"' -and $l -notmatch '"isMeta":true') { break }
+          if ($l -match '"type":"assistant"' -and $l -match 'mcp__ccd_turn__wrap_up') {
+            try { $o = $l | ConvertFrom-Json } catch { break }
+            foreach ($b in @($o.message.content)) {
+              if ($b.type -ne 'tool_use' -or $b.name -ne 'mcp__ccd_turn__wrap_up' -or -not $b.input.ask) { continue }
+              $acts = $b.input.actions
+              if ($acts -is [string]) { try { $acts = $acts | ConvertFrom-Json } catch { $acts = @() } }
+              $labels = @(@($acts) | ForEach-Object { ([string]$_.label).Trim() } | Where-Object { $_ })
+            }
+            break
+          }
+        }
+        if ($labels.Count -eq 0) { exit 0 }
+        # Named by when it started, so the Mac keeps only the latest turn's waiter.
+        $w = '{0}-{1}' -f [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(), [guid]::NewGuid().ToString('N').Substring(0, 8)
+        $until = (Get-Date).AddHours(6)
+        while ((Get-Date) -lt $until) {
+          try {
+            $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 40 -Uri "$Mac/wait/$sid/$w" -Headers @{ 'X-TBC-Key' = $Key }
+            if ($r.StatusCode -eq 200 -and $r.Content) {
+              $answer = ([string]$r.Content).Trim()
+              if (-not ($labels -contains $answer)) { exit 0 }    # not one of the buttons: ignored
+              $err = [Console]::OpenStandardError()
+              $bytes = [Text.Encoding]::UTF8.GetBytes('Touch Bar answer: ' + $answer)
+              $err.Write($bytes, 0, $bytes.Length)
+              $err.Flush()
+              exit 2
+            }
+          } catch {
+            $code = 0
+            try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+            if ($code -eq 410 -or $code -eq 401 -or $code -eq 404) { exit 0 }
+            Start-Sleep -Seconds 15    # the Mac is away (asleep, or Tailscale off): ask again later
+          }
+        }
+        exit 0
+        '@
+        [IO.File]::WriteAllText($helper, ($helperCode -replace '(?m)^        ', ''), (New-Object System.Text.UTF8Encoding $false))
+        $waiter = Join-Path $bar 'claudebar-wait.ps1'
+        [IO.File]::WriteAllText($waiter, ($waiterCode -replace '(?m)^        ', ''), (New-Object System.Text.UTF8Encoding $false))
+
+        function Add-HelperHook($ev, $script, $wake) {
           $a = New-Object System.Collections.ArrayList
-          foreach ($x in @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $helper, '-Mac', $mac, '-Key', $key)) { [void]$a.Add($x) }
+          foreach ($x in @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $script, '-Mac', $mac, '-Key', $key)) { [void]$a.Add($x) }
           $h = [ordered]@{ type = 'command'; command = 'powershell.exe'; args = $a; timeout = 20; async = $true }
+          # The waiter runs in the background for up to 6 hours, and exit code 2 wakes the session.
+          if ($wake) { $h.asyncRewake = $true; $h.timeout = 21700 }
           $hl = New-Object System.Collections.ArrayList
           [void]$hl.Add($h)
           $g = [ordered]@{ hooks = $hl }
@@ -190,13 +259,34 @@ enum RemoteSetup {
           [void]$list.Add($g)
           $s.hooks.$ev = $list
         }
-        Add-HelperHook 'SessionStart'
-        Add-HelperHook 'UserPromptSubmit'
-        Add-HelperHook 'Stop'
+        Add-HelperHook 'SessionStart'     $helper $false
+        Add-HelperHook 'UserPromptSubmit' $helper $false
+        Add-HelperHook 'Stop'             $helper $false
+        # The waiter starts when a turn ends, and again when a session restarts with a box still open.
+        Add-HelperHook 'Stop'             $waiter $true
+        Add-HelperHook 'SessionStart'     $waiter $true
 
-        # Model, context and limits for the bar's info strip (only if you have no status line yet).
+        # Answers from the Touch Bar reach a session as hook feedback, so Claude is told (in your own
+        # instructions file, %USERPROFILE%\\.claude\\CLAUDE.md) that they are your replies.
+        $md = Join-Path $dir 'CLAUDE.md'
+        $mdBlock = @'
+        <!-- touchbar-claude: start -->
+        ## Answers from my Touch Bar
+        When a turn ends with a question and buttons, I may answer from my Mac's Touch Bar instead of typing. That answer reaches you as hook feedback starting with "Touch Bar answer:". It is my reply: treat it exactly as if I had typed it.
+        <!-- touchbar-claude: end -->
+        '@
+        $mdText = ''
+        if (Test-Path $md) { $mdText = [IO.File]::ReadAllText($md, [Text.Encoding]::UTF8) }
+        $mdText = [regex]::Replace($mdText, '(?s)<!-- touchbar-claude: start -->.*?<!-- touchbar-claude: end -->', '').Trim()
+        if ($mdText) { $mdText += "`n`n" }
+        [IO.File]::WriteAllText($md, $mdText + ($mdBlock -replace '(?m)^        ', '').Trim() + "`n", (New-Object System.Text.UTF8Encoding $false))
+
+        # Model, context and limits for the bar's info strip (only if you have no other status line).
+        $statusLine = [ordered]@{ type = 'command'; command = "curl.exe -s -m 2 --connect-timeout 1 -H `"X-TBC-Key: $key`" --data-binary '@-' $mac/s" }
         if (-not ($s.PSObject.Properties.Name -contains 'statusLine')) {
-          $s | Add-Member -NotePropertyName statusLine -NotePropertyValue ([ordered]@{ type = 'command'; command = "curl.exe -s -m 2 --connect-timeout 1 -H `"X-TBC-Key: $key`" --data-binary '@-' $mac/s" })
+          $s | Add-Member -NotePropertyName statusLine -NotePropertyValue $statusLine
+        } elseif ((ConvertTo-Json $s.statusLine -Compress) -match 'X-TBC-Key') {
+          $s.statusLine = $statusLine
         } else {
           Write-Host 'You already have a status line, so model / context / limits will not show for this PC.'
         }

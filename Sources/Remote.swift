@@ -24,6 +24,7 @@ final class RemoteServer {
     private var counter = 0
     private var pairing: (code: String, until: Double)?
     private(set) var lastHeard: Double = 0
+    private let relay = AnswerRelay()
 
     // MARK: Lifecycle
 
@@ -34,11 +35,18 @@ final class RemoteServer {
             params.allowLocalEndpointReuse = true
             guard let l = try? NWListener(using: params, on: port) else { NSLog("Touchbar Claude: can't listen on \(Self.port)"); return }
             l.newConnectionHandler = { [weak self] c in self?.accept(c) }
+            relay.note = { [weak self] what, sid in
+                self?.logEvent(Date().timeIntervalSince1970, what, sid, [:])
+                if what == "wait-new" { self?.settle(sid) }
+            }
             l.start(queue: queue)
             listener = l
             let t = DispatchSource.makeTimerSource(queue: queue)
             t.schedule(deadline: .now() + 0.25, repeating: 0.25)
-            t.setEventHandler { [weak self] in self?.checkAsks() }
+            t.setEventHandler { [weak self] in
+                self?.checkAsks()
+                self?.relay.tick(now: Date().timeIntervalSince1970)
+            }
             t.resume()
             timer = t
         }
@@ -126,12 +134,16 @@ final class RemoteServer {
         }
     }
 
-    private func respond(_ c: NWConnection, _ status: Int, _ body: String = "", type: String = "text/plain; charset=utf-8") {
-        let reasons = [200: "OK", 204: "No Content", 401: "Unauthorized", 404: "Not Found", 413: "Too Large"]
+    private func respond(_ c: NWConnection, _ status: Int, _ body: String = "", type: String = "text/plain; charset=utf-8",
+                         sent: ((Bool) -> Void)? = nil) {
+        let reasons = [200: "OK", 204: "No Content", 401: "Unauthorized", 404: "Not Found", 410: "Gone", 413: "Too Large"]
         let b = Data(body.utf8)
         var head = "HTTP/1.1 \(status) \(reasons[status] ?? "OK")\r\nConnection: close\r\nContent-Length: \(b.count)\r\n"
         if !b.isEmpty { head += "Content-Type: \(type)\r\n" }
-        c.send(content: Data((head + "\r\n").utf8) + b, completion: .contentProcessed { _ in c.cancel() })
+        c.send(content: Data((head + "\r\n").utf8) + b, completion: .contentProcessed { error in
+            sent?(error == nil && c.state == .ready)
+            c.cancel()
+        })
     }
 
     private func route(_ r: Request, _ c: NWConnection) {
@@ -145,7 +157,20 @@ final class RemoteServer {
         case ("POST", "s"): status(r.body); respond(c, 204)
         case ("POST", "m"): info(r.body); respond(c, 204)
         case ("POST", "ask"): ask(r.body, c)
+        case ("GET", "wait") where parts.count == 3:
+            relay.wait(sid: Self.clean(parts[1]), id: Self.clean(parts[2]), now: lastHeard) { [weak self] status, body, sent in
+                self?.respond(c, status, body, sent: sent)
+            }
         default: respond(c, 404)
+        }
+    }
+
+    /// An answer you tapped on the bar for a PC session's next-step box, for its waiting hook.
+    /// `done` (on the main thread) says whether the hook took it; if not, answer in the app.
+    func answerPC(sid: String, text: String, done: @escaping (Bool) -> Void) {
+        let line = String(text.components(separatedBy: .newlines).joined(separator: " ").prefix(500))
+        queue.async { [self] in
+            relay.answer(sid: sid, text: line, now: Date().timeIntervalSince1970) { ok in DispatchQueue.main.async { done(ok) } }
         }
     }
 
@@ -162,6 +187,7 @@ final class RemoteServer {
         if (e == "tool" || e == "working"), let d = lastDone[sid], now - d < 2 { return }
         if e == "done" { lastDone[sid] = now }
         if e == "prompt" { lastDone[sid] = nil }
+        relay.moved(sid: sid, event: e, now: now)
         if ["tool", "fail", "prompt", "done", "end", "idle", "compact"].contains(e) {
             closeAsks(for: sid)
             try? FileManager.default.removeItem(at: Self.questionFile(sid))   // answered, or the session moved on
@@ -182,8 +208,21 @@ final class RemoteServer {
         try? (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
     }
 
+    /// A turn that ended while this Mac couldn't hear it (asleep, or the app restarting) would
+    /// leave its lane stuck on "working". A waiting hook checking in is proof the turn is over
+    /// (it only starts once one is), so a lane still "working" with nothing heard for a while is
+    /// marked done. (A hook can check in a moment before the PC's own "done" arrives, hence the wait.)
+    private func settle(_ sid: String) {
+        let f = Fleet.root.appendingPathComponent("sessions/\(sid)")
+        let parts = ((try? String(contentsOf: f, encoding: .utf8)) ?? "").split(separator: " ")
+        guard parts.count >= 4, parts[0] == "working" || parts[0] == "compacting",
+              let updated = Double(parts[3]), Date().timeIntervalSince1970 - updated > 20 else { return }
+        logEvent(Date().timeIntervalSince1970, "done", sid, ["trigger": "missed"])
+        Self.runHook("done", ["session_id": sid], ended: Int(updated))   // timed to when it was last heard
+    }
+
     /// Runs the local hook script with just the fields it reads, flagged as a remote session.
-    private static func runHook(_ e: String, _ j: [String: Any]) {
+    private static func runHook(_ e: String, _ j: [String: Any], ended: Int? = nil) {
         var slim: [String: Any] = [:]
         for k in ["session_id", "tool_name", "cwd", "agent_id", "source", "trigger"] { if let v = j[k] { slim[k] = v } }
         slim["transcript_path"] = "remote"
@@ -197,6 +236,7 @@ final class RemoteServer {
         p.arguments = [Fleet.root.appendingPathComponent("claudebar-hook.sh").path, e]
         var env = ProcessInfo.processInfo.environment
         env["CLAUDEBAR_REMOTE"] = "1"
+        if let ended { env["CLAUDEBAR_ENDED"] = String(ended) }
         p.environment = env
         let pipe = Pipe()
         p.standardInput = pipe
@@ -334,9 +374,11 @@ final class RemoteServer {
     private static func json(_ d: Data) -> [String: Any]? { try? JSONSerialization.jsonObject(with: d) as? [String: Any] }
 
     private static func sid(_ j: [String: Any]) -> String? {
-        let s = (j["session_id"] as? String ?? "").filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        let s = clean(j["session_id"] as? String ?? "")
         return s.isEmpty ? nil : s
     }
+
+    private static func clean(_ s: String) -> String { String(s.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }.prefix(100)) }
 
     /// Seconds since you last touched this Mac's keyboard, trackpad or Touch Bar.
     private static func secondsIdle() -> Double {

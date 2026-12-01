@@ -171,7 +171,9 @@ case "$event" in
     tool=""
     ;;
   done)
-    [ $busy = 1 ] && logstat done "$((now - pwork))"
+    # A finish the Touch Bar app noticed late (Remote.swift) says when the session was last heard.
+    ended=$(printf '%s' "${CLAUDEBAR_ENDED:-}" | tr -cd 0-9); [ -z "$ended" ] && ended=$now
+    [ $busy = 1 ] && logstat done "$((ended - pwork))"
     ;;
 esac
 

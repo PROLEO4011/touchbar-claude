@@ -34,7 +34,7 @@ final class MascotView: NSView {
     private var pendingTap: DispatchWorkItem?
     private var lastTap: (target: Target, at: Double)?
     private var allowHintUntil = 0.0
-    private var flash: (text: String, ok: Bool, at: Double)?
+    var flash: (text: String, ok: Bool, at: Double)?
     private var laneSeen: [String: Double] = [:]
     private var lastLook = "", lookChangedAt = 0.0
     private var scroller = Scroller()
@@ -42,11 +42,11 @@ final class MascotView: NSView {
     private var touchedSinceOpen = false
     /// An answer or Stop on its way to the Claude app (pressing takes Assist a moment): which key,
     /// and since when. Further taps wait until it's done, so one tap is one press.
-    private var sending: (key: Int, at: Double)?
+    var sending: (key: Int, at: Double)?
     /// Answering a question from the bar: which of its parts you're on, and what you've ticked.
-    private var promptStep: [String: Int] = [:]
-    private var ticked: [String: Set<Int>] = [:]
-    private var isSending: Bool { sending.map { now - $0.at < 6 } ?? false }
+    var promptStep: [String: Int] = [:]
+    var ticked: [String: Set<Int>] = [:]
+    var isSending: Bool { sending.map { now - $0.at < 6 } ?? false }
     // A question being answered on the bar: which one, answers so far, current multiple-choice picks.
     private var quiz: (askID: String, index: Int, answers: [String: String], picked: Set<Int>)?
 
@@ -58,7 +58,7 @@ final class MascotView: NSView {
     var wantsFastFrames: Bool {
         press != nil || !scroller.isSettled || (showingDetails && now - infoOpenedAt < 0.4)
     }
-    private var now: Double { CACurrentMediaTime() }
+    var now: Double { CACurrentMediaTime() }
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     init(model: StatusModel, compact: Bool) {
@@ -92,7 +92,7 @@ final class MascotView: NSView {
         touchedSinceOpen = false
     }
 
-    private func closeInfo() { detailsUntil = 0; model.focusOverride = nil }
+    func closeInfo() { detailsUntil = 0; model.focusOverride = nil }
 
     func infoChips() -> [InfoChip] {
         let (d, l, loading) = model.detailInfo()
@@ -104,7 +104,7 @@ final class MascotView: NSView {
     }
 
     /// The open prompt of the session the info is about, at the part you're answering.
-    private func currentPrompt() -> (s: StatusModel.Session, p: PendingPrompt, key: String)? {
+    func currentPrompt() -> (s: StatusModel.Session, p: PendingPrompt, key: String)? {
         guard let s = model.focusSession, let base = model.pending(for: s) else { return nil }
         let key = s.id + base.id
         return (s, base.step(promptStep[key] ?? 0), key)
@@ -277,74 +277,6 @@ final class MascotView: NSView {
         }
     }
 
-    /// One of the open prompt's keys in the info strip: Touchbar Claude Assist presses the same
-    /// button in the Claude app. Without it (or if it can't find the button), the Claude app comes
-    /// forward on that session so you can press it there.
-    private func pressPromptKey(_ i: Int) {
-        guard !isSending, let (s, p, key) = currentPrompt(), p.options.indices.contains(i) else { return }
-        model.attention.markSeen(s.id)
-        guard Assist.ready else {
-            model.activateFocusApp(sid: s.id)
-            flash = ("Answer in the app", true, now)
-            return
-        }
-        sending = (i, now)
-        // In the app a pick-any option is a checkbox named with its description too ("Red First
-        // option"); other answers go by their label alone. Try the likelier first.
-        let name = p.options[i], detail = p.details.indices.contains(i) ? p.details[i] : ""
-        let full = detail.isEmpty ? name : "\(name) \(detail)"
-        pressAny(p.multi ? [full, name] : [name, full], near: p.question) { [weak self] ok in
-            guard let self else { return }
-            self.sending = nil
-            guard ok else { return self.failed(s) }
-            if p.kind == .question && p.multi {                // ticked (or unticked): more can follow
-                self.ticked[key, default: []].formSymmetricDifference([i])
-            } else {
-                self.advance(s, p, key)
-            }
-        }
-    }
-
-    /// A pick-any question's Submit.
-    private func submitPrompt() {
-        guard !isSending, let (s, p, key) = currentPrompt(), Assist.ready else { return }
-        sending = (InfoChip.submitKey, now)
-        pressAny(["Submit"], near: p.question) { [weak self] ok in
-            guard let self else { return }
-            self.sending = nil
-            ok ? self.advance(s, p, key) : self.failed(s)
-        }
-    }
-
-    /// One part answered: on to the next part, or done.
-    private func advance(_ s: StatusModel.Session, _ p: PendingPrompt, _ key: String) {
-        ticked[key] = nil
-        if p.kind == .question && p.index + 1 < p.count {
-            promptStep[key] = p.index + 1
-            flash = ("Next question", true, now)
-        } else {
-            model.attention.answered.insert(key)
-            flash = ("Sent", true, now)
-            closeInfo()
-        }
-    }
-
-    private func failed(_ s: StatusModel.Session) {
-        flash = ("Do it in the app", false, now)
-        model.activateFocusApp(sid: s.id)
-    }
-
-    /// Asks Assist to press the first of `labels` it finds next to the question. The question alone
-    /// tells the right button apart (it sits right by its answers), so Assist only looks a few
-    /// levels up: much quicker than searching for the pane too.
-    private func pressAny(_ labels: [String], near question: String, done: @escaping (Bool) -> Void) {
-        var rest = labels.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
-        guard !rest.isEmpty else { return done(false) }
-        let label = rest.removeFirst()
-        Assist.send(["op": "press", "label": label, "context": [question], "levels": 6]) { [weak self] ok, _ in
-            if ok || rest.isEmpty { done(ok) } else { self?.pressAny(rest, near: question, done: done) }
-        }
-    }
 
     /// "Hold to stop" held down long enough: Assist presses the session's Stop button.
     private func stopFocusSession() {
