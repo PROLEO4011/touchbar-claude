@@ -37,6 +37,8 @@ struct Scene {
     var buddies = 0                // subagents running right now
     var celebration: Celebration = .classic
     var failAge: Double? = nil     // seconds since a tool failed, while it's recent
+    var plan: PlanProgress? = nil  // the step of Claude's task list it's on, while working
+    var planKey = ""               // which session's list (its progress line glides per session)
 }
 
 // MARK: - Geometry & palette
@@ -748,7 +750,9 @@ enum Renderer {
         ])
         let para = NSMutableParagraphStyle()
         para.lineBreakMode = .byTruncatingTail
-        let sub = NSAttributedString(string: sc.subtitle, attributes: [
+        // Working through a task list: the step after what it's doing, and a progress line.
+        let words = sc.plan.map { "\(sc.subtitle)  ·  Step \($0.number) of \($0.total): \($0.step)" } ?? sc.subtitle
+        let sub = NSAttributedString(string: words, attributes: [
             .paragraphStyle: para,
             .font: NSFont.systemFont(ofSize: 12, weight: .regular),
             .foregroundColor: NSColor(white: 1, alpha: 0.6),
@@ -762,5 +766,8 @@ enum Renderer {
         let subX = x + titleCol + 10
         sub.draw(with: NSRect(x: subX, y: y + (th - sub.size().height) / 2 + 0.5, width: max(0, maxX - subX), height: sub.size().height),
                  options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        if let p = sc.plan, let c = NSGraphicsContext.current?.cgContext, maxX - subX > 20 {
+            PlanBar.draw(c, CGRect(x: subX, y: bounds.maxY - 3.5, width: maxX - subX, height: 2), key: sc.planKey, fraction: p.fraction)
+        }
     }
 }

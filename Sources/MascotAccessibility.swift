@@ -21,6 +21,7 @@ extension MascotView {
             return model.lanes().map { "\($0.title): \($0.subtitle)" }.joined(separator: "; ")
         }
         let s = model.scene()
-        return "Claude: \(s.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))), \(s.subtitle)"
+        let step = s.plan.map { ", step \($0.number) of \($0.total): \($0.step)" } ?? ""
+        return "Claude: \(s.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))), \(s.subtitle)\(step)"
     }
 }

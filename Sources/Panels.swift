@@ -58,6 +58,29 @@ enum BarText {
     static func width(_ s: String, size: CGFloat, weight: NSFont.Weight = .regular) -> CGFloat {
         NSAttributedString(string: s, attributes: [.font: NSFont.systemFont(ofSize: size, weight: weight)]).size().width
     }
+
+    private static var fits: [String: String] = [:]
+
+    /// `head + middle + tail` within maxWidth, shortening only the middle ("Run the te… · 2m").
+    /// Worked out once per text and width, not every frame.
+    static func fit(_ head: String, _ middle: String, _ tail: String, size: CGFloat, maxWidth: CGFloat) -> String {
+        let key = "\(head)\u{1}\(middle)\u{1}\(tail)\u{1}\(size)\u{1}\(Int(maxWidth))"
+        if let hit = fits[key] { return hit }
+        var out = head + middle + tail
+        if width(out, size: size) > maxWidth {
+            let room = maxWidth - width(head + "…" + tail, size: size)
+            var lo = 0, hi = middle.count                      // the longest start of `middle` that fits
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                if width(String(middle.prefix(mid)), size: size) <= room { lo = mid } else { hi = mid - 1 }
+            }
+            // Too little room for a useful piece: keep more of the middle and let the tail go.
+            out = lo >= 16 ? head + middle.prefix(lo).trimmingCharacters(in: .whitespaces) + "…" + tail : head + middle
+        }
+        if fits.count > 200 { fits.removeAll() }
+        fits[key] = out
+        return out
+    }
 }
 
 private let clayColor = CGColor(srgbRed: 0.85, green: 0.47, blue: 0.34, alpha: 1)
@@ -213,7 +236,14 @@ enum LaneRenderer {
             BarText.draw(lane.title, size: 12, weight: .semibold, at: NSPoint(x: tx, y: r.minY + 0.5), maxWidth: tw)
             let subColor: NSColor = lane.scene.mood == .waiting || lane.look == .unseen ? NSColor(srgbRed: 1, green: 0.72, blue: 0.6, alpha: 1)
                 : NSColor(white: 1, alpha: offline ? 0.45 : 0.6)
-            BarText.draw(lane.subtitle, size: 10.5, color: subColor, at: NSPoint(x: r.minX + 48, y: r.minY + 15), maxWidth: textEnd - r.minX - 48)
+            let subX = r.minX + 48, subW = textEnd - subX
+            var sub = lane.subtitle
+            if let p = lane.scene.plan {                             // working through a task list
+                let parts = p.laneParts(lane.scene.subtitle)
+                sub = BarText.fit(parts.head, parts.step, parts.tail, size: 10.5, maxWidth: subW)
+                PlanBar.draw(c, CGRect(x: subX, y: r.maxY - 2.5, width: subW, height: 2), key: lane.sid, fraction: p.fraction)
+            }
+            BarText.draw(sub, size: 10.5, color: subColor, at: NSPoint(x: subX, y: r.minY + 15), maxWidth: subW)
             Feedback.key(c, key, symbol: "info.circle", pressed: infoPressed(i), size: 11)
             c.restoreGState()
         }

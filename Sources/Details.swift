@@ -12,6 +12,7 @@ struct SessionDetails {
     var project = ""
     var branch = ""
     var pending: PendingPrompt?   // a question or next-step box waiting for your answer
+    var plan = TaskPlan()         // Claude's task list for this turn (see Plan.swift)
 
     var modelName: String { Self.prettyModel(model) }
 
@@ -183,14 +184,17 @@ final class TranscriptReader {
             let isPrompt = msg["content"] is String || arr.contains(where: { $0["type"] as? String == "text" })
             if isPrompt { d.prompts += 1 }
             // Your next message answers whatever was open; a question's own answer comes back as its result.
-            if isPrompt && (obj["isMeta"] as? Bool) != true { d.pending = nil }
+            // A new turn starts its own task list (or none).
+            if isPrompt && (obj["isMeta"] as? Bool) != true { d.pending = nil; d.plan = TaskPlan() }
             if let p = d.pending, p.kind == .question,
                arr.contains(where: { $0["type"] as? String == "tool_result" && $0["tool_use_id"] as? String == p.id }) { d.pending = nil }
         }
         guard type == "assistant", let msg = obj["message"] as? [String: Any] else { return }
         for block in msg["content"] as? [[String: Any]] ?? [] where block["type"] as? String == "tool_use" {
             let id = block["id"] as? String ?? "", input = block["input"] as? [String: Any] ?? [:]
-            switch block["name"] as? String {
+            let name = block["name"] as? String ?? ""
+            if TaskPlan.tools.contains(name) { d.plan.apply(tool: name, input: input) }
+            switch name {
             case "AskUserQuestion": d.pending = PendingPrompt.question(id: id, input: input)
             case "mcp__ccd_turn__wrap_up": d.pending = PendingPrompt.nextStep(id: id, input: input)
             default: break

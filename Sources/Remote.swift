@@ -25,6 +25,7 @@ final class RemoteServer {
     private var pairing: (code: String, until: Double)?
     private(set) var lastHeard: Double = 0
     private let relay = AnswerRelay()
+    private let plans = RemotePlans()             // only used on `queue`
 
     // MARK: Lifecycle
 
@@ -183,6 +184,7 @@ final class RemoteServer {
         guard Self.events.contains(e), let j = Self.json(body), let sid = Self.sid(j) else { return }
         let now = Date().timeIntervalSince1970
         logEvent(now, e, sid, j)
+        plans.track(e, sid, j)
         // Tool updates are sent in the background on the PC, so one can land just after "done".
         if (e == "tool" || e == "working"), let d = lastDone[sid], now - d < 2 { return }
         if e == "done" { lastDone[sid] = now }
@@ -451,6 +453,7 @@ final class RemoteServer {
         let url = Fleet.root.appendingPathComponent("status/\(sid).json")
         let info = (try? Data(contentsOf: Fleet.root.appendingPathComponent("remote/info/\(sid).json"))).flatMap(json)
         d.pending = pending(sid: sid, info: info)
+        d.plan = TaskPlan.load(RemotePlans.file(sid)) ?? TaskPlan()
         guard let data = try? Data(contentsOf: url), let o = json(data) else {
             // No status line from the PC: use what its helper read from the transcript.
             if let o = info {

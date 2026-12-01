@@ -29,6 +29,11 @@ enum InfoStrip {
                       prompt: PendingPrompt? = nil, picked: Set<Int> = [], canStop: Bool = false) -> [InfoChip] {
         var out: [InfoChip] = []
         if canStop { out.append(InfoChip(label: "", value: "Hold to stop", key: InfoChip.stopKey)) }
+        // Working through a task list: the step it's on (with how much is done), then the next.
+        if let p = d?.plan.progress {
+            out.append(InfoChip(label: "STEP \(p.number) OF \(p.total)", value: p.step, gauge: p.fraction, wide: true))
+            if let n = p.next { out.append(InfoChip(label: "NEXT", value: n, wide: true)) }
+        }
         // An open question or next-step box comes first: its question, a key per option, then
         // Claude's summary to scroll through.
         if let p = prompt {

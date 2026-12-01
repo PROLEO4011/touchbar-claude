@@ -345,6 +345,11 @@ extension StatusModel {
         if sc.tired >= 0.8 && !sc.sleeping && sc.mood != .done {     // sweating: worth a /compact soon
             sc.subtitle += " · context \(Int((sc.tired * 100).rounded()))%"
         }
+        // Working through a task list: which step (a failure or compacting says more for now).
+        if let s, sc.mood == .working, !sc.compacting, sc.failAge == nil, let p = details.cached(s.id)?.plan.progress {
+            sc.plan = p
+            sc.planKey = s.id
+        }
     }
 
     /// Lane-sized tool names, so the elapsed time still fits.
@@ -413,7 +418,8 @@ extension StatusModel {
         decorate(&sc, for: s, now: now, short: true)
         let look = look(for: s, now: now)
         apply(look, to: &sc, session: s, now: now, short: true)
-        return Lane(sid: id, remote: fleet.remote.contains(id), scene: sc, title: fleet.label(id), subtitle: sc.subtitle, look: look)
+        return Lane(sid: id, remote: fleet.remote.contains(id), scene: sc, title: fleet.label(id),
+                    subtitle: sc.plan?.laneLine(sc.subtitle) ?? sc.subtitle, look: look)
     }
 
     var hiddenLaneCount: Int { fleet.panes.isEmpty ? max(0, fleet.order.count - 3) : max(0, fleet.panes.count - 3) }

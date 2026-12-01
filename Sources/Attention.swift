@@ -108,6 +108,7 @@ extension StatusModel {
 
     /// Puts what a session's look means into its scene: the words, and the mascot's pose.
     func apply(_ look: Attention.Look, to sc: inout Scene, session s: Session, now: Double, short: Bool) {
+        if look != .none { sc.plan = nil }                         // this says more than the step it's on
         switch look {
         case .none: return
         case .asks(let p):
