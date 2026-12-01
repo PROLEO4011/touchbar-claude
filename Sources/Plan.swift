@@ -141,18 +141,18 @@ struct PlanProgress: Equatable {
 
     var fraction: Double { total > 0 ? Double(finished) / Double(total) : 0 }
 
-    /// A lane's subtitle with the step in place of the tool: "3/7 · Run the tests · 2m". The step
-    /// is the part that gets shortened when space is short. (The mascot still shows the tool.)
-    func laneParts(_ subtitle: String) -> (head: String, step: String, tail: String) {
-        var rest = subtitle.range(of: " · ").map { String(subtitle[$0.upperBound...]) } ?? ""
+    /// A lane's subtitle with the step after what Claude is doing: "Searching · 2m · 3/7 Run the
+    /// tests". What it's doing always shows; the step gets whatever room is left, and is left out
+    /// when that's too little to read.
+    func laneParts(_ subtitle: String) -> (head: String, step: String) {
         // Minutes are enough next to a step ("7m 36s" -> "7m"): the room goes to the step.
-        rest = rest.replacingOccurrences(of: #"^(\d+m) \d+s"#, with: "$1", options: .regularExpression)
-        return ("\(number)/\(total) · ", step, rest.isEmpty ? "" : " · " + rest)
+        let doing = subtitle.replacingOccurrences(of: #"(\d+m) \d+s"#, with: "$1", options: .regularExpression)
+        return ("\(doing) · \(number)/\(total) ", step)
     }
 
     func laneLine(_ subtitle: String) -> String {
         let p = laneParts(subtitle)
-        return p.head + p.step + p.tail
+        return p.head + p.step
     }
 }
 

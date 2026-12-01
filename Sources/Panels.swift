@@ -61,10 +61,11 @@ enum BarText {
 
     private static var fits: [String: String] = [:]
 
-    /// `head + middle + tail` within maxWidth, shortening only the middle ("Run the te… · 2m").
+    /// `head + middle + tail` within maxWidth, shortening only the middle ("… 3/7 Run the te…").
     /// Worked out once per text and width, not every frame.
-    static func fit(_ head: String, _ middle: String, _ tail: String, size: CGFloat, maxWidth: CGFloat) -> String {
-        let key = "\(head)\u{1}\(middle)\u{1}\(tail)\u{1}\(size)\u{1}\(Int(maxWidth))"
+    static func fit(_ head: String, _ middle: String, _ tail: String = "", size: CGFloat, maxWidth: CGFloat,
+                    least: Int = 16, orDrop: Bool = false) -> String {
+        let key = "\(head)\u{1}\(middle)\u{1}\(tail)\u{1}\(size)\u{1}\(Int(maxWidth))\u{1}\(least)\u{1}\(orDrop)"
         if let hit = fits[key] { return hit }
         var out = head + middle + tail
         if width(out, size: size) > maxWidth {
@@ -74,8 +75,10 @@ enum BarText {
                 let mid = (lo + hi + 1) / 2
                 if width(String(middle.prefix(mid)), size: size) <= room { lo = mid } else { hi = mid - 1 }
             }
-            // Too little room for a useful piece: keep more of the middle and let the tail go.
-            out = lo >= 16 ? head + middle.prefix(lo).trimmingCharacters(in: .whitespaces) + "…" + tail : head + middle
+            // Less than `least` characters of the middle would fit: leave the middle out (`orDrop`),
+            // or keep more of it and let the tail go.
+            if lo >= least { out = head + middle.prefix(lo).trimmingCharacters(in: .whitespaces) + "…" + tail }
+            else { out = orDrop ? (head + tail).trimmingCharacters(in: .whitespaces) : head + middle }
         }
         if fits.count > 200 { fits.removeAll() }
         fits[key] = out
@@ -240,7 +243,7 @@ enum LaneRenderer {
             var sub = lane.subtitle
             if let p = lane.scene.plan {                             // working through a task list
                 let parts = p.laneParts(lane.scene.subtitle)
-                sub = BarText.fit(parts.head, parts.step, parts.tail, size: 10.5, maxWidth: subW)
+                sub = BarText.fit(parts.head, parts.step, size: 10.5, maxWidth: subW, least: 6, orDrop: true)
                 PlanBar.draw(c, CGRect(x: subX, y: r.maxY - 2.5, width: subW, height: 2), key: lane.sid, fraction: p.fraction)
             }
             BarText.draw(sub, size: 10.5, color: subColor, at: NSPoint(x: subX, y: r.minY + 15), maxWidth: subW)
