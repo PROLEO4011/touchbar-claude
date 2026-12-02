@@ -60,6 +60,7 @@ A small helper on the PC also reports each session's title and Remote Control id
 
 - **Only your devices can connect.** The Touch Bar app only accepts connections from your tailnet with a secret key, and Tailscale encrypts the link.
 - **Your PC sessions never slow down.** Tool updates are sent in the background. The rest wait at most 2 s when the Mac can't be reached.
+- **It catches up after a dropout.** If a turn ends while the Mac can't be reached (asleep, or Tailscale or a VPN dropping the link), the PC sends it again once it can, for up to 6 hours. The lane then shows the finish and the turn's question and buttons instead of staying stuck.
 - **Allow / Deny only waits when you're here.** A permission prompt waits for the Touch Bar only while you're using this Mac (any input in the last 2 minutes). Otherwise it passes straight through, so answering on your phone or the PC is never delayed.
 - **To undo:** use the menu's **Disconnect Windows PC**, and restore `settings.json.claudebar-backup` on the PC.
 

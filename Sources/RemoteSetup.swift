@@ -188,10 +188,33 @@ enum RemoteSetup {
         $ErrorActionPreference = 'SilentlyContinue'
         $ProgressPreference = 'SilentlyContinue'
         [Console]::InputEncoding = [Text.Encoding]::UTF8
-        $in = [Console]::In.ReadToEnd() | ConvertFrom-Json
+        $raw = [Console]::In.ReadToEnd()
+        $in = $raw | ConvertFrom-Json
         $sid = ([string]$in.session_id) -replace '[^A-Za-z0-9_-]', ''
         $t = [string]$in.transcript_path
         if (-not $sid -or -not $t -or -not (Test-Path $t)) { exit 0 }
+        $start = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $until = (Get-Date).AddHours(6)
+        # A turn's end is sent again a few seconds later, and until the Mac can be reached: one that
+        # happened while it was away (asleep, or Tailscale off) would leave its lane stuck. The Mac
+        # only takes it (200) when it missed the first, and then gets this session's info again too.
+        if ([string]$in.hook_event_name -eq 'Stop') {
+          $OutputEncoding = New-Object System.Text.UTF8Encoding $false    # what's piped to the helper below
+          Start-Sleep -Seconds 3
+          $body = [Text.Encoding]::UTF8.GetBytes((@{ session_id = $sid; cwd = [string]$in.cwd; catchup_at = $start / 1000.0 } | ConvertTo-Json -Compress))
+          while ((Get-Date) -lt $until) {
+            try {
+              $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -Method Post -Uri "$Mac/e/done" -Headers @{ 'X-TBC-Key' = $Key } -ContentType 'application/json' -Body $body
+              if ($r.StatusCode -eq 200) { $raw | & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'claudebar-pc.ps1') -Mac $Mac -Key $Key }
+              break
+            } catch {
+              $code = 0
+              try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+              if ($code -eq 401 -or $code -eq 404) { exit 0 }
+              Start-Sleep -Seconds 15
+            }
+          }
+        }
         $fs = [IO.File]::Open($t, 'Open', 'Read', 'ReadWrite')
         $n = [Math]::Min($fs.Length, 400KB)
         [void]$fs.Seek(-$n, 'End')
@@ -219,7 +242,6 @@ enum RemoteSetup {
         if ($labels.Count -eq 0) { exit 0 }
         # Named by when it started, so the Mac keeps only the latest turn's waiter.
         $w = '{0}-{1}' -f [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(), [guid]::NewGuid().ToString('N').Substring(0, 8)
-        $until = (Get-Date).AddHours(6)
         while ((Get-Date) -lt $until) {
           try {
             $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 40 -Uri "$Mac/wait/$sid/$w" -Headers @{ 'X-TBC-Key' = $Key }
@@ -301,6 +323,22 @@ enum RemoteSetup {
         Write-Host 'Restart your Claude Code sessions on this PC so they pick up the new hooks.'
         Write-Host "To undo: copy $path.claudebar-backup back over $path."
         """
+    }
+}
+
+extension RemoteServer {
+    /// This Mac's Tailscale address (100.x.y.z), if Tailscale is connected.
+    static func tailscaleIP() -> String? {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return nil }
+        defer { freeifaddrs(list) }
+        for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            guard let sa = p.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+            let b = withUnsafeBytes(of: addr) { Array($0) }
+            if b[0] == 100 && (b[1] & 0xC0) == 64 { return b.map(String.init).joined(separator: ".") }
+        }
+        return nil
     }
 }
 

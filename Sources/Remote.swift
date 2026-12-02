@@ -21,6 +21,7 @@ final class RemoteServer {
     private struct Ask { let id: String; let sid: String; let conn: NWConnection; let created: Double }
     private var asks: [String: Ask] = [:]
     private var lastDone: [String: Double] = [:]
+    private var edges: [String: Double] = [:]     // when each session's turn last began or ended (this Mac's clock)
     private var counter = 0
     private var pairing: (code: String, until: Double)?
     private(set) var lastHeard: Double = 0
@@ -154,7 +155,7 @@ final class RemoteServer {
         lastHeard = Date().timeIntervalSince1970
         switch (r.method, parts.first ?? "") {
         case ("GET", "ping"): respond(c, 200, "ok")
-        case ("POST", "e") where parts.count == 2: event(parts[1], r.body); respond(c, 204)
+        case ("POST", "e") where parts.count == 2: respond(c, event(parts[1], r.body) ? 200 : 204)
         case ("POST", "s"): status(r.body); respond(c, 204)
         case ("POST", "m"): info(r.body); respond(c, 204)
         case ("POST", "ask"): ask(r.body, c)
@@ -180,21 +181,25 @@ final class RemoteServer {
     private static let events: Set<String> = ["idle", "prompt", "working", "tool", "fail", "waiting", "done",
                                               "compact", "compacted", "sub-start", "sub-stop", "end"]
 
-    private func event(_ e: String, _ body: Data) {
-        guard Self.events.contains(e), let j = Self.json(body), let sid = Self.sid(j) else { return }
+    /// True only for a turn's end sent again that the bar had missed (see catchUp).
+    private func event(_ e: String, _ body: Data) -> Bool {
+        guard Self.events.contains(e), let j = Self.json(body), let sid = Self.sid(j) else { return false }
+        if e == "done", let at = (j["catchup_at"] as? NSNumber)?.doubleValue { return catchUp(sid, at, j) }
         let now = Date().timeIntervalSince1970
         logEvent(now, e, sid, j)
         plans.track(e, sid, j)
         // Tool updates are sent in the background on the PC, so one can land just after "done".
-        if (e == "tool" || e == "working"), let d = lastDone[sid], now - d < 2 { return }
+        if (e == "tool" || e == "working"), let d = lastDone[sid], now - d < 2 { return false }
         if e == "done" { lastDone[sid] = now }
         if e == "prompt" { lastDone[sid] = nil }
+        if ["prompt", "done", "idle", "end"].contains(e) { edges[sid] = now }
         relay.moved(sid: sid, event: e, now: now)
         if ["tool", "fail", "prompt", "done", "end", "idle", "compact"].contains(e) {
             closeAsks(for: sid)
             try? FileManager.default.removeItem(at: Self.questionFile(sid))   // answered, or the session moved on
         }
         Self.runHook(e, j)
+        return false
     }
 
     /// Diagnostics: the last 400 events from the PC (time, event, session, tool, subagent and
@@ -221,6 +226,26 @@ final class RemoteServer {
               let updated = Double(parts[3]), Date().timeIntervalSince1970 - updated > 20 else { return }
         logEvent(Date().timeIntervalSince1970, "done", sid, ["trigger": "missed"])
         Self.runHook("done", ["session_id": sid], ended: Int(updated))   // timed to when it was last heard
+    }
+
+    /// A turn's end, sent again by the PC's waiting hook a few seconds after it happened (and until
+    /// the Mac can be reached). Taken only when it was missed: no turn began or ended around then
+    /// or since, nothing newer heard, and the lane isn't already showing that finish (15 s allows
+    /// for the two clocks). Then the turn's leftovers are cleared, older hooks go home, and the 200
+    /// has the PC send the session's info (title, box, context) again.
+    private func catchUp(_ sid: String, _ at: Double, _ j: [String: Any]) -> Bool {
+        let f = ((try? String(contentsOf: Fleet.root.appendingPathComponent("sessions/\(sid)"), encoding: .utf8)) ?? "").split(separator: " ")
+        let since = f.count >= 4 ? Double(f[1]) ?? 0 : 0, heard = f.count >= 4 ? Double(f[3]) ?? 0 : 0
+        if edges[sid] ?? 0 > at - 15 || heard > at + 5 || (f.first == "done" && since >= at - 15) { return false }
+        let now = Date().timeIntervalSince1970
+        edges[sid] = now
+        logEvent(now, "done", sid, ["trigger": "caught-up"])
+        relay.turnEnded(sid: sid, at: at)
+        plans.track("end", sid, j)
+        closeAsks(for: sid)
+        try? FileManager.default.removeItem(at: Self.questionFile(sid))
+        Self.runHook("done", j, ended: Int(min(at, now)))
+        return true
     }
 
     /// Runs the local hook script with just the fields it reads, flagged as a remote session.
@@ -412,20 +437,6 @@ final class RemoteServer {
         default:
             return false
         }
-    }
-
-    /// This Mac's Tailscale address (100.x.y.z), if Tailscale is connected.
-    static func tailscaleIP() -> String? {
-        var list: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&list) == 0, let first = list else { return nil }
-        defer { freeifaddrs(list) }
-        for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
-            guard let sa = p.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
-            let addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
-            let b = withUnsafeBytes(of: addr) { Array($0) }
-            if b[0] == 100 && (b[1] & 0xC0) == 64 { return b.map(String.init).joined(separator: ".") }
-        }
-        return nil
     }
 
     // MARK: What the remote status line told us

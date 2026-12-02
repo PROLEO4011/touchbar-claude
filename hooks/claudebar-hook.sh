@@ -184,6 +184,8 @@ case "$state" in
     [ "$pstate" = "$state" ] && since=$psince
     ;;
 esac
+# A finish heard late dates from when it happened, so the lane says how long it's been idle.
+[ "$state" = done ] && [ -n "${CLAUDEBAR_ENDED:-}" ] && since=$ended
 
 printf '%s %s %s %s %s %s %s\n' "$state" "$since" "$work" "$now" "${tool:--}" "$recent" "$streak" > "$f.tmp" && mv -f "$f.tmp" "$f"
 exit 0
