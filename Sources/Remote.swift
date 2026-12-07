@@ -18,7 +18,7 @@ final class RemoteServer {
     private let queue = DispatchQueue(label: "touchbarclaude.remote")
     private var listener: NWListener?
     private var timer: DispatchSourceTimer?
-    private struct Ask { let id: String; let sid: String; let conn: NWConnection; let created: Double }
+    private struct Ask { let id: String; let sid: String; let conn: NWConnection; let created: Double; let req: String; var shown: Bool }
     private var asks: [String: Ask] = [:]
     private var lastDone: [String: Double] = [:]
     private var edges: [String: Double] = [:]     // when each session's turn last began or ended (this Mac's clock)
@@ -198,6 +198,8 @@ final class RemoteServer {
             closeAsks(for: sid)
             try? FileManager.default.removeItem(at: Self.questionFile(sid))   // answered, or the session moved on
         }
+        // Claude Code's notice that a prompt has waited ~6 s for you: one the PC's app didn't approve.
+        if e == "waiting" { for (id, a) in asks where a.sid == sid { show(id) } }
         Self.runHook(e, j)
         return false
     }
@@ -209,7 +211,8 @@ final class RemoteServer {
         let agent = (j["agent_id"] as? String).map { "agent_id=\($0.prefix(8))" } ?? "-"
         let type = (j["agent_type"] as? String).map { "agent_type=\($0)" } ?? "-"
         let trigger = (j["trigger"] as? String).map { " trigger=\($0)" } ?? ""
-        let line = String(format: "%.2f", now) + " \(e) \(sid.prefix(8)) tool=\(j["tool_name"] as? String ?? "-") \(agent) \(type)\(trigger)\n"
+        let mode = e == "ask" ? (j["permission_mode"] as? String).map { " mode=\($0)" } ?? "" : ""
+        let line = String(format: "%.2f", now) + " \(e) \(sid.prefix(8)) tool=\(j["tool_name"] as? String ?? "-") \(agent) \(type)\(trigger)\(mode)\n"
         var lines = ((try? String(contentsOf: url, encoding: .utf8)) ?? "").split(separator: "\n").suffix(399).map(String.init)
         lines.append(line.trimmingCharacters(in: .newlines))
         try? (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
@@ -293,13 +296,17 @@ final class RemoteServer {
 
     // MARK: Allow / Deny
 
-    /// Holds the PC's request open until you answer on the bar (or the session moves on).
+    /// Holds the PC's request open until you answer on the bar (or the session moves on). The PC's Claude
+    /// app is asked too and often approves by itself, so Allow / Deny only shows once the PC says the
+    /// prompt is waiting for you (see event). Questions always need you, so they show at once.
     private func ask(_ body: Data, _ c: NWConnection) {
         guard let j = Self.json(body), let sid = Self.sid(j) else { respond(c, 204); return }
-        Self.runHook("waiting", j)
-        // A question stays on the bar (in its info) until it's answered, even when the PC can't
-        // wait for the bar: it's only the hook that times out, not the question.
-        if j["tool_name"] as? String == "AskUserQuestion", let input = j["tool_input"] as? [String: Any],
+        let tool = (j["tool_name"] as? String ?? "").filter { $0.isLetter || $0.isNumber || "_.-".contains($0) }
+        let question = tool == "AskUserQuestion"
+        logEvent(Date().timeIntervalSince1970, "ask", sid, j)
+        if question { Self.runHook("waiting", j) }
+        // A question stays on the bar until it's answered, even when the PC can't wait: only the hook times out.
+        if question, let input = j["tool_input"] as? [String: Any],
            let d = try? JSONSerialization.data(withJSONObject: ["id": j["tool_use_id"] as? String ?? "q", "input": input] as [String: Any]) {
             try? FileManager.default.createDirectory(at: Self.questionFile(sid).deletingLastPathComponent(), withIntermediateDirectories: true)
             try? d.write(to: Self.questionFile(sid))
@@ -310,28 +317,26 @@ final class RemoteServer {
         counter += 1
         let now = Date().timeIntervalSince1970
         let id = "\(Int(now))-\(70000 + counter % 10000)"
-        let tool = (j["tool_name"] as? String ?? "").filter { $0.isLetter || $0.isNumber || "_.-".contains($0) }
         let input = j["tool_input"] as? [String: Any] ?? [:]
-        var summary = ""
-        for k in ["command", "file_path", "notebook_path", "url", "query", "pattern", "description", "prompt"] {
-            if let v = input[k] as? String, !v.isEmpty { summary = v; break }
-        }
-        summary = String(summary.components(separatedBy: .newlines).joined(separator: " ").prefix(300))
-        let perm = Fleet.root.appendingPathComponent("perm")
-        try? FileManager.default.createDirectory(at: perm, withIntermediateDirectories: true)
-        var details = ""                                          // questions: the bar shows the choices
-        if tool == "AskUserQuestion", let d = try? JSONSerialization.data(withJSONObject: input), let s = String(data: d, encoding: .utf8) {
-            details = s
-        }
-        try? "\(sid)\n\(tool)\n\(Int(now))\n\(summary)\n\(details)\n".write(to: perm.appendingPathComponent("\(id).req"), atomically: true, encoding: .utf8)
-        asks[id] = Ask(id: id, sid: sid, conn: c, created: now)
-        c.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .failed, .cancelled: self?.drop(id)            // the PC gave up (or was answered there)
-            default: break
-            }
+        let first = ["command", "file_path", "notebook_path", "url", "query", "pattern", "description", "prompt"]
+            .lazy.compactMap { input[$0] as? String }.first { !$0.isEmpty } ?? ""
+        let summary = String(first.components(separatedBy: .newlines).joined(separator: " ").prefix(300))
+        let details = question ? (try? JSONSerialization.data(withJSONObject: input)).flatMap { String(data: $0, encoding: .utf8) } ?? "" : ""
+        asks[id] = Ask(id: id, sid: sid, conn: c, created: now, req: "\(sid)\n\(tool)\n\(Int(now))\n\(summary)\n\(details)\n", shown: false)
+        if question { show(id) }
+        c.stateUpdateHandler = { [weak self] state in                 // the PC gave up (or was answered there)
+            if case .failed = state { self?.drop(id) } else if case .cancelled = state { self?.drop(id) }
         }
         watchForHangUp(c, id)
+    }
+
+    /// Puts a held request on the bar (perm/<id>.req, read by Fleet).
+    private func show(_ id: String) {
+        guard let a = asks[id], !a.shown else { return }
+        asks[id]?.shown = true
+        let perm = Fleet.root.appendingPathComponent("perm")
+        try? FileManager.default.createDirectory(at: perm, withIntermediateDirectories: true)
+        try? a.req.write(to: perm.appendingPathComponent("\(id).req"), atomically: true, encoding: .utf8)
     }
 
     /// The PC closing its end (its hook timed out or was cancelled) shows up as end-of-stream.
