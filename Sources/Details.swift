@@ -16,11 +16,27 @@ struct SessionDetails {
 
     var modelName: String { Self.prettyModel(model) }
 
-    /// Context window size: 1M models are marked "[1m]"; otherwise assume 200k unless usage proves bigger.
+    /// What the context is measured against: how much Claude Code keeps before it compacts. That's
+    /// the whole window, except on 1M-window models, which it compacts at 400k (unless usage has
+    /// already gone past that). The window is the status line's when it's known, else by model
+    /// (older models have 200k unless marked "[1m]", or usage proves bigger).
     var contextLimit: Int {
-        if windowSize > 0 { return windowSize }
-        if model.contains("[1m]") || contextTokens > 200_000 { return 1_000_000 }
-        return 200_000
+        let window = windowSize > 0 ? windowSize
+            : (model.contains("[1m]") || contextTokens > 200_000 || Self.hasMillionWindow(model) ? 1_000_000 : 200_000)
+        return window >= 1_000_000 && contextTokens <= Self.compactsAt ? Self.compactsAt : window
+    }
+    static let compactsAt = 400_000
+
+    /// Claude 5 models, Fable, Mythos, and Opus / Sonnet 4.6 and later have a 1M window as standard.
+    static func hasMillionWindow(_ id: String) -> Bool {
+        let parts = id.replacingOccurrences(of: "[1m]", with: "").split(separator: "-").map(String.init)
+        guard parts.count >= 2, parts[0] == "claude", parts[1].allSatisfy(\.isLetter) else { return false }
+        let family = parts[1]
+        if family == "fable" || family == "mythos" { return true }
+        let nums = parts.dropFirst(2).prefix { $0.allSatisfy(\.isNumber) && $0.count <= 2 }.compactMap { Int($0) }
+        guard let major = nums.first else { return false }
+        let minor = nums.dropFirst().first ?? 0
+        return major >= 5 || (major == 4 && minor >= 6 && (family == "opus" || family == "sonnet"))
     }
 
     static func prettyModel(_ id: String) -> String {

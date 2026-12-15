@@ -32,7 +32,7 @@ A little Claude guy on your MacBook Touch Bar that shows what Claude Code is doi
 - **Subagent buddies:** mini Claudes hammer alongside while subagents run.
 - **Compacting:** the mascot gets squeezed by a press.
 - **Ouch:** a flinch, a red `!` and "Ouch! … failed" when a tool fails.
-- **Tired:** sweat drops from 60% of the context window, droopy eyes and a "context 86%" note from 80%.
+- **Tired:** sweat drops from 60% of the context, droopy eyes and a "context 86%" note from 80%. Context counts toward the point where Claude Code compacts: 400k on 1M-window models (all current ones), the whole window on older 200k ones. The info strip shows the same percentage.
 - **Naps:** after 10 minutes with nothing happening it dozes off (`Zzz`).
 - **Finishes vary:** confetti and flag, fireworks, or a dance. Tasks over 5 minutes get the big one.
 - **Sounds:** a ping when a session needs you (again after 2 minutes), a chime when a task of 20 s or more finishes. Toggle in the menu.
