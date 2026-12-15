@@ -5,8 +5,8 @@ import Cocoa
 /// to keep that file short).
 extension MascotView {
     /// One of the open prompt's keys in the info strip: Touchbar Claude Assist presses the same
-    /// button in the Claude app, and a PC session's next-step answer goes straight to the PC.
-    /// Without either (or if the button can't be found), the Claude app comes forward on that
+    /// button in the Claude app. A PC session's next-step answer goes straight to the PC instead
+    /// when its box isn't on screen in the app. Failing both, the Claude app comes forward on that
     /// session so you can press it there.
     func pressPromptKey(_ i: Int) {
         guard !isSending, let (s, p, key) = currentPrompt(), p.options.indices.contains(i) else { return }
@@ -16,30 +16,32 @@ extension MascotView {
         let name = p.options[i], detail = p.details.indices.contains(i) ? p.details[i] : ""
         let full = detail.isEmpty ? name : "\(name) \(detail)"
         let labels = p.multi ? [full, name] : [name, full]
-        let inApp = { [weak self] in
+        let byHand = { [weak self] in                          // nothing could answer it: over to you
             guard let self else { return }
-            guard Assist.ready else {
-                self.sending = nil
-                self.model.activateFocusApp(sid: s.id)
-                self.flash = ("Answer in the app", true, self.now)
-                return
-            }
-            self.sending = (i, self.now)
-            if p.kind == .nextStep && self.model.fleet.remote.contains(s.id) { return self.answerRemote(s, p, key, labels) }
-            self.pressLocal(s, p, key, i, labels)
-        }
-        // A PC session's next-step box: straight to the PC, where its Stop hook is waiting for an
-        // answer. Without one (an older PC setup, or the PC away), answered in the app instead.
-        guard p.kind == .nextStep, model.fleet.remote.contains(s.id) else { return inApp() }
-        sending = (i, now)
-        RemoteServer.shared.answerPC(sid: s.id, text: name) { [weak self] ok in
-            guard let self else { return }
-            Self.trace("handed \"\(name)\" to the PC's hook: \(ok ? "taken" : "no hook waiting")", fresh: true)
-            guard ok else { return inApp() }
             self.sending = nil
-            self.advance(s, p, key)
-            self.dismissBox(s, p)
+            self.model.activateFocusApp(sid: s.id)
+            self.flash = ("Answer in the app", true, self.now)
         }
+        sending = (i, now)
+        guard p.kind == .nextStep, model.fleet.remote.contains(s.id) else {
+            return Assist.ready ? pressLocal(s, p, key, i, labels) : byHand()
+        }
+        // A PC session's next-step box. Its button in the Claude app sends the answer, as a click
+        // does. When the box isn't on screen there (or Assist is off), the answer goes straight to
+        // the PC, where its Stop hook waits for one.
+        let toPC = { [weak self] in
+            RemoteServer.shared.answerPC(sid: s.id, text: name) { ok in
+                guard let self else { return }
+                Self.trace("handed \"\(name)\" to the PC's hook: \(ok ? "taken" : "no hook waiting")")
+                guard ok else { return byHand() }
+                self.sending = nil
+                self.advance(s, p, key)
+                self.dismissBox(s, p)
+            }
+        }
+        Self.trace("answering \"\(model.fleet.label(s.id))\" with \(name)", fresh: true)
+        guard Assist.ready, model.fleet.visible?.contains(s.id) ?? true else { return toPC() }
+        answerInApp(s, p, key, labels, otherwise: toPC)
     }
 
     /// After an answer went straight to the PC, the box stays up in the Claude app until Claude's
@@ -73,56 +75,29 @@ extension MascotView {
         }
     }
 
-    /// A Remote Control session puts a suggested answer in its message box for you to send (a click
-    /// in the app does the same), and won't replace text that's already there. So it's answered only
-    /// into an empty box, and each step is judged by what the pane then shows rather than by the
-    /// press's own report: the box is replaced as it's pressed, and macOS calls that a failed press.
-    private func answerRemote(_ s: StatusModel.Session, _ p: PendingPrompt, _ key: String, _ labels: [String]) {
-        let title = model.fleet.label(s.id)
+    /// A PC session's next-step answer, pressed in the Claude app: a Remote Control box's buttons
+    /// now send the answer when clicked (they used to only put it in the message box). A Claude
+    /// window that isn't in front can't be read and doesn't update, so the app comes forward for
+    /// the moment this takes, then you're put back. `otherwise` runs when the button isn't there.
+    private func answerInApp(_ s: StatusModel.Session, _ p: PendingPrompt, _ key: String, _ labels: [String],
+                             otherwise: @escaping () -> Void) {
         let wasInFront = NSWorkspace.shared.frontmostApplication
-        let finish = { [weak self] (ok: Bool, text: String) in
-            guard let self else { return }
-            Self.trace("finished: \(ok ? "sent" : text)")
-            self.sending = nil
-            if ok {                                        // back to what you were doing
-                if let app = wasInFront, app.bundleIdentifier != "com.anthropic.claudefordesktop" {
+        let moved = wasInFront?.bundleIdentifier != "com.anthropic.claudefordesktop"
+        if moved {
+            model.activateFocusApp(sid: s.id)
+            Self.trace("brought the Claude app forward")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (moved ? 0.4 : 0)) { [weak self] in
+            self?.pressWhenShown(labels, near: p.question) { ok, why in
+                guard let self else { return }
+                Self.trace("pressed the answer: \(ok ? "ok" : why)")
+                if moved, let app = wasInFront {                  // back to what you were doing
                     app.activate(options: [.activateIgnoringOtherApps])   // a plain activate() from the bar is refused
                 }
-                return self.advance(s, p, key)
-            }
-            self.flash = (text, false, self.now)
-            self.model.activateFocusApp(sid: s.id)
-        }
-        Self.trace("answering \"\(title)\" in the app with \(labels.first ?? "")")
-        paneHasDraft(title) { [weak self] draft in
-            guard let self else { return }
-            Self.trace("before: message box \(draft.map { $0 ? "has text" : "empty" } ?? "not found")")
-            guard draft != true else { return finish(false, "Message box has text") }
-            // A Claude window in the background doesn't update until it's in front: the answer
-            // would sit unseen and Send wouldn't appear. Bring it forward for the moment this takes.
-            self.model.activateFocusApp(sid: s.id)
-            Self.trace("brought the Claude app forward")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                self.pressWhenShown(labels, near: p.question) { ok, why in
-                    Self.trace("pressed the answer: \(ok ? "ok" : why)")
-                    guard ok || why.contains("didn't take the press") else { return finish(false, "Do it in the app") }
-                    guard draft == false else {                 // couldn't find the pane: don't send blind
-                        self.model.attention.answered.insert(key)
-                        return finish(false, "Press Send in the app")
-                    }
-                    self.waitForDraft(title, want: true) { landed in   // the answer is in once the pane shows Send
-                        Self.trace("answer in the box: \(landed)")
-                        guard landed else { return finish(false, "Do it in the app") }
-                        self.pressAny(["Send"], near: title, levels: 18) { ok, why in
-                            Self.trace("pressed Send: \(ok ? "ok" : why)")
-                            if ok { return finish(true, "") }            // sent: no need to stay and watch
-                            self.waitForDraft(title, want: false) { sent in   // sending empties the box
-                                if !sent { self.model.attention.answered.insert(key) }
-                                finish(sent, "Press Send in the app")
-                            }
-                        }
-                    }
-                }
+                // The box is replaced as it's pressed, which macOS reports as a press that didn't take.
+                guard ok || why.contains("didn't take the press") else { return otherwise() }
+                self.sending = nil
+                self.advance(s, p, key)
             }
         }
     }
@@ -144,25 +119,6 @@ extension MascotView {
         let url = Assist.dir.appendingPathComponent("trace.txt")
         let old = fresh ? "" : ((try? String(contentsOf: url, encoding: .utf8)) ?? "")
         try? (old + "\(Date()) \(line)\n").write(to: url, atomically: true, encoding: .utf8)
-    }
-
-    /// Waits for a pane's message box to have text (`want` true) or to be empty: a few looks,
-    /// a moment apart, since the app takes a little while to update.
-    private func waitForDraft(_ title: String, want: Bool, tries: Int = 6, done: @escaping (Bool) -> Void) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            self?.paneHasDraft(title) { draft in
-                if draft == want { return done(true) }
-                if draft == nil || tries <= 1 { return done(false) }
-                self?.waitForDraft(title, want: want, tries: tries - 1, done: done)
-            }
-        }
-    }
-
-    /// Whether a session's message box already has text: its pane only shows a Send button then.
-    /// Read from Assist's list of the app's buttons (deleted straight after: it holds snippets of
-    /// your conversations). nil when the pane couldn't be found.
-    func paneHasDraft(_ title: String, done: @escaping (Bool?) -> Void) {
-        readPane(title) { lines in done(lines.map { $0.contains("AXButton Send") }) }
     }
 
     /// What one session's pane shows (its roles and short labels), from Assist's list of the app's
