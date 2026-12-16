@@ -102,3 +102,34 @@ final class AnswerRelay {
         w.held?.reply(410, "", { _ in })
     }
 }
+
+extension RemoteServer {
+    /// What of a PC event the hook gets: only the fields it uses, never prompts or tool output.
+    /// That includes the id of a command or Monitor Claude starts in the background (or stops),
+    /// and, for a background task's completion notice, just its task ids and whether it says
+    /// the task ended (a Monitor's notices carry events until the last one).
+    static func hookInput(_ j: [String: Any]) -> [String: Any] {
+        var slim: [String: Any] = [:]
+        for k in ["session_id", "tool_name", "cwd", "agent_id", "source", "trigger"] { if let v = j[k] { slim[k] = v } }
+        slim["transcript_path"] = "remote"
+        let input = j["tool_input"] as? [String: Any] ?? [:]
+        var keep: [String: Any] = [:]
+        // A shell command, so the hook can tell which program it runs (it keeps only that name).
+        if let cmd = input["command"] as? String { keep["command"] = String(cmd.prefix(4000)) }
+        for k in ["task_id", "shell_id"] { if let v = input[k] as? String { keep[k] = v } }
+        if !keep.isEmpty { slim["tool_input"] = keep }
+        if let r = j["tool_response"] as? [String: Any] {
+            let ids = ["backgroundTaskId", "taskId"].reduce(into: [String: Any]()) { o, k in if let v = r[k] as? String { o[k] = v } }
+            if !ids.isEmpty { slim["tool_response"] = ids }
+        }
+        if let p = j["prompt"] as? String, p.contains("<task-notification>") {
+            slim["prompt"] = p.components(separatedBy: "</task-notification>").compactMap { block -> String? in
+                guard let a = block.range(of: "<task-id>"), let b = block.range(of: "</task-id>", range: a.upperBound..<block.endIndex)
+                else { return nil }
+                let ended = block.contains("<status>") ? "\n<status>ended</status>" : ""
+                return "<task-notification>\n<task-id>\(block[a.upperBound..<b.lowerBound])</task-id>\(ended)\n</task-notification>"
+            }.joined(separator: "\n")
+        }
+        return slim
+    }
+}

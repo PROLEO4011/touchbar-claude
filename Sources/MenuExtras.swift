@@ -17,6 +17,7 @@ let previewCatalog: [(String, Mood, ((inout Scene) -> Void)?)] = [
     ("Tool failed (ouch)", .working, { $0.failAge = $0.t.truncatingRemainder(dividingBy: 2); $0.subtitle = "Ouch! Running a command failed" }),
     ("Tired (context 92% full)", .working, { $0.tired = 0.92 }),
     ("Needs you", .waiting, nil),
+    ("Waiting on subagents", .idle, { $0.buddies = 2; $0.sleeping = false; $0.title = "Waiting..."; $0.subtitle = "Waiting on 2 subagents · 3m" }),
     ("Sleeping", .idle, { $0.sleeping = true; $0.title = "Zzz..."; $0.subtitle = "Napping · idle 12m" }),
     ("Finish: confetti + flag", .done, { $0.celebration = .classic }),
     ("Finish: fireworks", .done, { $0.celebration = .fireworks }),

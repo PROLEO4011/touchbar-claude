@@ -117,6 +117,8 @@ final class RemotePlans {
         let url = Self.file(sid)
         switch e {
         case "prompt", "end":
+            // A background task's completion notice comes in as a prompt, but carries on the same task.
+            if (j["prompt"] as? String)?.contains("<task-notification>") == true { return }
             plans[sid] = nil
             try? FileManager.default.removeItem(at: url)
         case "tool":

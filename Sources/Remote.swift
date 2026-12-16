@@ -253,14 +253,7 @@ final class RemoteServer {
 
     /// Runs the local hook script with just the fields it reads, flagged as a remote session.
     private static func runHook(_ e: String, _ j: [String: Any], ended: Int? = nil) {
-        var slim: [String: Any] = [:]
-        for k in ["session_id", "tool_name", "cwd", "agent_id", "source", "trigger"] { if let v = j[k] { slim[k] = v } }
-        slim["transcript_path"] = "remote"
-        // A shell command, so the hook can tell which program it runs (it keeps only that name).
-        if let cmd = (j["tool_input"] as? [String: Any])?["command"] as? String {
-            slim["tool_input"] = ["command": String(cmd.prefix(4000))]
-        }
-        guard let data = try? JSONSerialization.data(withJSONObject: slim) else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: hookInput(j)) else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = [Fleet.root.appendingPathComponent("claudebar-hook.sh").path, e]

@@ -3,6 +3,8 @@
 # Usage (from Claude Code hooks): claudebar-hook.sh <event>, one of
 #   idle | prompt | working | tool | fail | waiting | done | compact | compacted | sub-start | sub-stop | end
 # Writes ~/.claude/claudebar/sessions/<session_id> as: state since workStart updated tool
+# (state: working, waiting, compacting, done, idle, or background: turn over, waiting on its subagents
+# or background commands)
 # and appends a line per prompt / tool / finished task to stats/<YYYY-MM-DD>.tsv.
 # Must stay silent on stdout (UserPromptSubmit output would be added to the prompt).
 
@@ -70,12 +72,49 @@ esac
 
 # A subagent's own tool calls arrive under the parent session (with an agent_id). Count them in
 # the stats, but don't let them change what the main session shows: it's busy running the subagent.
+# Each of its tool calls also shows the subagent is still alive (the app drops one silent for 45 min).
 case "$event" in
   working|tool|fail)
-    if [ -n "$(field agent_id)" ]; then
+    aid=$(field agent_id | tr -cd 'A-Za-z0-9_-')
+    if [ -n "$aid" ]; then
+      [ -f "$root/subagents/$sid/$aid" ] && touch "$root/subagents/$sid/$aid"
       [ "$event" = "working" ] || logstat "$event" "$tool"
       exit 0
     fi
+    ;;
+esac
+
+# Commands and Monitors Claude runs in the background: one marker each until the task's completion notice
+# comes back (as a prompt, which starts Claude's next turn) or Claude stops it. A turn that ends
+# while any of these or a subagent is still running is waiting on them rather than done.
+bg="$root/background/$sid"
+notice=0
+case "$event" in
+  tool)
+    tid=$(field tool_response.backgroundTaskId | tr -cd 'A-Za-z0-9_-')
+    [ -z "$tid" ] && [ "$tool" = Monitor ] && tid=$(field tool_response.taskId | tr -cd 'A-Za-z0-9_-')
+    [ -n "$tid" ] && mkdir -p "$bg" 2>/dev/null && : > "$bg/$tid"
+    case "$tool" in
+      TaskStop|KillShell|KillBash)
+        for k in task_id shell_id; do
+          tid=$(field "tool_input.$k" | tr -cd 'A-Za-z0-9_-')
+          [ -n "$tid" ] && rm -f "$bg/$tid"
+        done ;;
+    esac
+    ;;
+  prompt)
+    p=$(field prompt)
+    case "$p" in
+      *"<task-notification>"*)
+        notice=1
+        # Only a notice that says the task ended (has a status): a Monitor's events come without one.
+        for tid in $(printf '%s\n' "$p" | awk '
+            /<task-id>/ { id = $0; sub(/.*<task-id>/, "", id); sub(/<\/task-id>.*/, "", id) }
+            /<status>/ { ended = 1 }
+            /<\/task-notification>/ { if (ended && id != "") print id; id = ""; ended = 0 }' | tr -cd 'A-Za-z0-9_\n-'); do
+          rm -f "$bg/$tid" "$root/subagents/$sid/$tid"
+        done ;;
+    esac
     ;;
 esac
 
@@ -111,7 +150,7 @@ elif [ -n "$transcript" ] && [ "$event" != "end" ]; then
 fi
 
 if [ "$event" = "end" ]; then
-  rm -rf "$f" "$meta/$sid" "$root/subagents/$sid" "$root/fails/$sid"
+  rm -rf "$f" "$meta/$sid" "$root/subagents/$sid" "$bg" "$root/fails/$sid"
   exit 0
 fi
 
@@ -132,7 +171,12 @@ case "$event" in
     recent="-"; streak=0 ;;
 esac
 busy=0
-case "$pstate" in working|waiting|compacting) busy=1 ;; esac
+case "$pstate" in working|waiting|compacting|background) busy=1 ;; esac
+# Waiting on background work, a completion notice carries on the same task; your own new
+# prompt starts a new one (and closes the last in the stats, as of when its turn ended).
+if [ "$pstate" = background ] && [ "$event" = prompt ] && [ $notice = 0 ]; then
+  logstat done "$((psince - pwork))"; busy=0
+fi
 
 state=$event
 case "$event" in
@@ -141,7 +185,7 @@ case "$event" in
     ;;
   prompt)
     state=working; tool=""
-    logstat prompt ""
+    [ $notice = 0 ] && logstat prompt ""          # a completion notice isn't one of your prompts
     ;;
   tool)
     state=working
@@ -173,19 +217,25 @@ case "$event" in
   done)
     # A finish the Touch Bar app noticed late (Remote.swift) says when the session was last heard.
     ended=$(printf '%s' "${CLAUDEBAR_ENDED:-}" | tr -cd 0-9); [ -z "$ended" ] && ended=$now
-    [ $busy = 1 ] && logstat done "$((ended - pwork))"
+    # Subagents or background commands still running (and heard from within the app's limits):
+    # Claude will be back when they finish, so it's waiting on them, not done.
+    if [ -n "$(find "$root/subagents/$sid" -type f -mmin -45 2>/dev/null | head -1)$(find "$bg" -type f -mmin -60 2>/dev/null | head -1)" ]; then
+      state=background
+    else
+      [ $busy = 1 ] && logstat done "$((ended - pwork))"
+    fi
     ;;
 esac
 
 since=$now; work=$now
 case "$state" in
-  working|compacting|waiting|done)
+  working|compacting|waiting|done|background)
     [ $busy = 1 ] && work=$pwork
     [ "$pstate" = "$state" ] && since=$psince
     ;;
 esac
 # A finish heard late dates from when it happened, so the lane says how long it's been idle.
-[ "$state" = done ] && [ -n "${CLAUDEBAR_ENDED:-}" ] && since=$ended
+[ -n "${CLAUDEBAR_ENDED:-}" ] && { [ "$state" = done ] || [ "$state" = background ]; } && since=$ended
 
 printf '%s %s %s %s %s %s %s\n' "$state" "$since" "$work" "$now" "${tool:--}" "$recent" "$streak" > "$f.tmp" && mv -f "$f.tmp" "$f"
 exit 0

@@ -33,6 +33,7 @@ struct Lane {
 final class Fleet {
     static let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar")
     private(set) var subagents: [String: Int] = [:]
+    private(set) var background: [String: Int] = [:]      // commands running in the background
     private(set) var fails: [String: (at: Double, tool: String)] = [:]
     private(set) var asks: [PermissionAsk] = []
     private(set) var labels: [String: String] = [:]
@@ -126,7 +127,7 @@ final class Fleet {
                 newDead.insert(s.id)
                 try? fm.removeItem(at: Self.root.appendingPathComponent("sessions/\(s.id)"))
                 try? fm.removeItem(at: meta)
-                try? fm.removeItem(at: Self.root.appendingPathComponent("subagents/\(s.id)"))
+                for d in ["subagents", "background"] { try? fm.removeItem(at: Self.root.appendingPathComponent("\(d)/\(s.id)")) }
                 continue
             }
             let cwd = lines.count > 1 ? lines[1] : ""
@@ -191,7 +192,14 @@ final class Fleet {
     // MARK: Fast state (every tick)
 
     private func readSubagents(_ now: Double) {
-        let dir = Self.root.appendingPathComponent("subagents")
+        subagents = countMarkers("subagents", now, maxAge: 45 * 60)      // older: a subagent that never reported back
+        // Older: most likely something left running, like a dev server, that Claude isn't waiting on.
+        background = countMarkers("background", now, maxAge: 60 * 60)
+    }
+
+    /// Marker files per session (see claudebar-hook.sh), dropping any not touched for `maxAge`.
+    private func countMarkers(_ name: String, _ now: Double, maxAge: Double) -> [String: Int] {
+        let dir = Self.root.appendingPathComponent(name)
         var out: [String: Int] = [:]
         for sid in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where !sid.hasPrefix(".") {
             let sub = dir.appendingPathComponent(sid)
@@ -199,11 +207,11 @@ final class Fleet {
             var n = 0
             for f in files {
                 let m = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)?.timeIntervalSince1970 ?? 0
-                if now - m > 45 * 60 { try? fm.removeItem(at: f) } else { n += 1 }   // a subagent that never reported back
+                if now - m > maxAge { try? fm.removeItem(at: f) } else { n += 1 }
             }
             if n > 0 { out[sid] = n }
         }
-        subagents = out
+        return out
     }
 
     private func readFails(_ now: Double) {
@@ -316,7 +324,13 @@ extension StatusModel {
                 sc.celebration = took >= 300 ? .big : [.classic, .fireworks, .dance][Int(s.since) % 3]
             }
         }
-        if sc.mood == .idle {
+        // Its turn is over, but Claude started subagents or background commands and comes back
+        // when they finish: say it's waiting on them (its subagents keep busy beside it), not ready.
+        if sc.mood == .idle, let s, s.state == "background",
+           let on = Self.waitingOn(agents: sc.buddies, tasks: fleet.background[s.id] ?? 0, short: short) {
+            sc.title = "Waiting..."
+            sc.subtitle = on + " · " + Self.duration(now - s.since)
+        } else if sc.mood == .idle {
             let last = s?.updated ?? (shown.map(\.updated).max() ?? launchedAt)
             if Renderer.shouldSleep(idleFor: now - last) {
                 sc.sleeping = true
@@ -350,6 +364,20 @@ extension StatusModel {
             sc.plan = p
             sc.planKey = s.id
         }
+    }
+
+    /// "Waiting on 2 subagents and a background task" (lanes: "Waiting · 2 agents, 1 task"), or
+    /// nil when nothing is running.
+    static func waitingOn(agents: Int, tasks: Int, short: Bool) -> String? {
+        guard agents + tasks > 0 else { return nil }
+        if short {
+            let parts = [agents > 0 ? "\(agents) agent\(agents == 1 ? "" : "s")" : nil,
+                         tasks > 0 ? "\(tasks) task\(tasks == 1 ? "" : "s")" : nil]
+            return "Waiting · " + parts.compactMap { $0 }.joined(separator: ", ")
+        }
+        let a = agents == 1 ? "a subagent" : "\(agents) subagents"
+        let t = tasks == 1 ? "a background task" : "\(tasks) background tasks"
+        return "Waiting on " + (agents == 0 ? t : tasks == 0 ? a : "\(a) and \(t)")
     }
 
     /// Lane-sized tool names, so the elapsed time still fits.
